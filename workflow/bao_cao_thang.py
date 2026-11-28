@@ -142,16 +142,6 @@ PROD_CODES = {
     "mieng_thit": "1201",
 }
 
-HISTORY_HEADERS = [
-    "Năm", "Tháng", "Tuần số", "Nhãn tuần", "Từ ngày", "Đến ngày",
-    "KV Tổng", "Quản lý", "Khu vực / Tỉnh", "Mã NQ", "NHƯỢNG QUYỀN",
-    "Còn hoạt động", "Ngày KD", "Tổng bánh", "Bình quân/ngày",
-    "Hamburger", "Hotdog", "Pita", "Sandwich (phần)",
-    "Bò thượng hạng", "Miếng gà", "Miếng tôm", "Miếng thịt",
-    "Doanh thu (VNĐ)", "Thu hồi công nợ (VNĐ)",
-]
-
-
 # --------------------------------------------------------------------------------------
 # TIỆN ÍCH CHUẨN HÓA & TUẦN LỊCH
 # --------------------------------------------------------------------------------------
@@ -489,15 +479,92 @@ def _read_single_excel(path: str, harvest_texts: List[str]) -> pd.DataFrame:
     return pd.concat(sheet_frames, ignore_index=True)
 
 
+def _is_debt_collection_filename(path: str) -> bool:
+    """Kiểm tra tên file có chứa 'thu hồi công nợ' (có dấu hoặc không dấu) hay không."""
+    name = strip_accents(os.path.splitext(os.path.basename(path))[0]).lower()
+    name_norm = re.sub(r"[\s_\-]+", " ", name).strip()
+    return "thu hoi cong no" in name_norm
+
+
+def _read_debt_collection_df(df: pd.DataFrame, debt_map: Dict[str, float]) -> bool:
+    """Tìm bảng có cột Mã KH và PS NỢ trong DataFrame, cộng dồn PS NỢ theo Mã NQ."""
+    if df is None or df.empty:
+        return False
+    max_scan = min(20, len(df))
+    hdr_idx = None
+    col_ma = None
+    col_ps_no = None
+    for idx in range(max_scan):
+        row_vals = [strip_accents(str(v or "")).strip().lower() for v in df.iloc[idx].tolist()]
+        c_ma = next((i for i, h in enumerate(row_vals) if h in ("ma kh", "ma nq", "makh", "manq")), None)
+        c_ps = next((i for i, h in enumerate(row_vals) if re.sub(r"\s+", " ", h) == "ps no"), None)
+        if c_ma is not None and c_ps is not None:
+            hdr_idx = idx
+            col_ma = c_ma
+            col_ps_no = c_ps
+            break
+    if hdr_idx is None:
+        return False
+
+    seen_codes = set()
+    dup_count = 0
+    for r in range(hdr_idx + 1, len(df)):
+        ma = norm_code(df.iloc[r, col_ma])
+        if not ma:
+            continue
+        raw_ps = df.iloc[r, col_ps_no]
+        if pd.isna(raw_ps):
+            ps_no = 0.0
+        elif isinstance(raw_ps, (int, float)) and not isinstance(raw_ps, bool):
+            ps_no = float(raw_ps)
+        else:
+            s_ps = str(raw_ps).replace(",", "").replace(" ", "").strip()
+            try:
+                ps_no = float(s_ps) if s_ps else 0.0
+            except ValueError:
+                ps_no = 0.0
+        if ma in seen_codes:
+            dup_count += 1
+            if debt_map.get(ma, 0.0) == 0.0 and ps_no != 0.0:
+                debt_map[ma] = ps_no
+            continue
+        seen_codes.add(ma)
+        debt_map[ma] = ps_no
+    if dup_count > 0:
+        print(f"  Đã loại bỏ {dup_count} dòng trùng Mã KH trong file thu hồi công nợ.")
+    return True
+
+
+def _read_debt_collection_file(path: str, debt_map: Dict[str, float]) -> None:
+    """Đọc file thu hồi công nợ (.xls, .xlsx, .csv) và cập nhật PS NỢ theo từng Mã NQ."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".csv":
+        df_csv = None
+        for enc in ("utf-8-sig", "utf-8", "cp1258", "latin1"):
+            try:
+                df_csv = pd.read_csv(path, header=None, dtype=object, encoding=enc)
+                break
+            except Exception:
+                continue
+        if df_csv is not None:
+            _read_debt_collection_df(df_csv, debt_map)
+        return
+
+    sheets = pd.read_excel(path, sheet_name=None, header=None, dtype=object)
+    for sheet_df in sheets.values():
+        _read_debt_collection_df(sheet_df, debt_map)
+
+
 def parse_date_range_from_filenames(paths: Sequence[str], default_year: Optional[int] = None) -> Optional[dict]:
     """Nhận diện khoảng ngày/tháng/năm từ 1 hoặc nhiều tên file báo cáo tuần."""
     if not paths:
         return None
-    if len(paths) == 1:
-        return parse_date_range_from_filename(paths[0], default_year=default_year)
+    sales_paths = [p for p in paths if not _is_debt_collection_filename(p)] or list(paths)
+    if len(sales_paths) == 1:
+        return parse_date_range_from_filename(sales_paths[0], default_year=default_year)
 
     parsed_dates: List[dt.date] = []
-    for p in paths:
+    for p in sales_paths:
         info = parse_date_range_from_filename(p, default_year=default_year)
         if info and "slot" in info:
             # Nếu tên file chỉ có 1 ngày (dd.mm), parse trực tiếp khoảng ngày từ tên file
@@ -536,6 +603,7 @@ def load_weekly_inputs(
         raise ValueError("Chưa có file báo cáo tuần nào được chọn.")
 
     frames = []
+    debt_by_store: Dict[str, float] = {}
     for p in paths:
         ext = os.path.splitext(p)[1].lower()
         if ext == ".zip":
@@ -546,17 +614,28 @@ def load_weekly_inputs(
                         if not n.endswith("/")
                         and "__MACOSX" not in n
                         and not os.path.basename(n).startswith("~$")
-                        and os.path.splitext(n)[1].lower() in (".xls", ".xlsx")
+                        and os.path.splitext(n)[1].lower() in (".xls", ".xlsx", ".csv")
                     ]
                     if not members:
-                        raise ValueError(f"Không tìm thấy file .xls / .xlsx nào trong file zip: {p}")
+                        raise ValueError(f"Không tìm thấy file .xls / .xlsx / .csv nào trong file zip: {p}")
                     for member in sorted(members):
                         extracted = zf.extract(member, tmpdir)
-                        frames.append(_read_single_excel(extracted, harvest_texts))
+                        if _is_debt_collection_filename(extracted):
+                            _read_debt_collection_file(extracted, debt_by_store)
+                        elif os.path.splitext(extracted)[1].lower() in (".xls", ".xlsx"):
+                            frames.append(_read_single_excel(extracted, harvest_texts))
+        elif _is_debt_collection_filename(p):
+            if ext in (".xls", ".xlsx", ".csv"):
+                _read_debt_collection_file(p, debt_by_store)
+            else:
+                raise ValueError(f"Định dạng file thu hồi công nợ không được hỗ trợ: {ext}")
         elif ext in (".xls", ".xlsx"):
             frames.append(_read_single_excel(p, harvest_texts))
         else:
             raise ValueError(f"Định dạng file không được hỗ trợ: {ext} (chỉ nhận .xls, .xlsx, .zip)")
+
+    if not frames:
+        raise ValueError("Chưa có file doanh số bán hàng tuần hợp lệ (chỉ tìm thấy file thu hồi công nợ).")
 
     df = pd.concat(frames, ignore_index=True)
 
@@ -599,6 +678,7 @@ def load_weekly_inputs(
         "days": days_by_store,
         "names": name_by_store,
         "item_names": item_names,
+        "debt": debt_by_store,
     }
 
 
@@ -855,6 +935,99 @@ def _read_legacy_store_info(wb_val: openpyxl.Workbook) -> Tuple[dict, dict, dict
     return names_map, kv_map, days_map, week_store_data
 
 
+def _resolve_formula_value(wb_val: openpyxl.Workbook, ws_val, ws_form, r: int, c: int):
+    """Lấy giá trị ô; nếu data_only=True chưa có cache thì tự giải tham chiếu sheet hoặc phép nhân đơn giản."""
+    val = ws_val.cell(r, c).value
+    if val is not None or ws_form is None:
+        return val
+    f = ws_form.cell(r, c).value
+    if not isinstance(f, str) or not f.startswith("="):
+        return f
+    expr = f[1:].strip()
+    m_ref = re.match(r"^(?:'([^']+)'|([A-Za-z0-9_. ]+))!(\$?[A-Z]+\$?\d+)$", expr)
+    if m_ref:
+        sh_name = m_ref.group(1) or m_ref.group(2)
+        coord = m_ref.group(3).replace("$", "")
+        if sh_name in wb_val.sheetnames:
+            return wb_val[sh_name][coord].value
+    m_mul = re.match(r"^(\d+(?:\.\d+)?)(%?)\s*\*\s*(\d+(?:\.\d+)?)(%?)$", expr)
+    if m_mul:
+        a = float(m_mul.group(1)) / (100.0 if m_mul.group(2) else 1.0)
+        b = float(m_mul.group(3)) / (100.0 if m_mul.group(4) else 1.0)
+        return a * b
+    return None
+
+
+def _aggregate_raw_sheet_for_dash(
+    wb_val: openpyxl.Workbook,
+    stores: OrderedDict,
+    legacy_days: dict,
+    legacy_week_data: Optional[dict] = None,
+) -> dict:
+    """Tính lại số liệu dashboard theo quản lý từ sheet DuLieuTho(tuan_nay) khi file gốc chưa cache công thức."""
+    agg: Dict[str, dict] = {}
+    if "DuLieuTho(tuan_nay)" not in wb_val.sheetnames:
+        return agg
+    ws = wb_val["DuLieuTho(tuan_nay)"]
+    avg_lists: Dict[str, List[float]] = defaultdict(list)
+    for r in range(2, ws.max_row + 1):
+        ma = norm_code(ws.cell(r, 1).value)
+        if not ma or ma.startswith("TỔNG"):
+            continue
+        st = stores.get(ma)
+        sup_key = st["ql"] if st else norm_supporter(ws.cell(r, 3).value)
+        if sup_key not in SUPPORTER_BY_KEY:
+            continue
+        bucket = agg.setdefault(
+            sup_key,
+            {
+                "hamburger": 0.0, "hotdog": 0.0, "pita": 0.0, "sandwich": 0.0,
+                "avg": 0.0, "bo_th": 0.0, "mieng_ga": 0.0, "mieng_tom": 0.0,
+                "mieng_thit": 0.0, "rev": 0.0, "debt": 0.0,
+            },
+        )
+        hb = _to_float(ws.cell(r, 7).value)
+        hd = _to_float(ws.cell(r, 8).value)
+        pt = _to_float(ws.cell(r, 9).value)
+        sw_mieng = _to_float(ws.cell(r, 10).value)
+        sw = _to_float(ws.cell(r, 11).value) or (sw_mieng / 2.0)
+        rev_raw = _to_float(ws.cell(r, 5).value)
+        rev_4 = _to_float(ws.cell(r, 6).value) or round(rev_raw * 1.04)
+
+        bucket["hamburger"] += hb
+        bucket["hotdog"] += hd
+        bucket["pita"] += pt
+        bucket["sandwich"] += sw
+        bucket["bo_th"] += _to_float(ws.cell(r, 12).value)
+        bucket["mieng_ga"] += _to_float(ws.cell(r, 13).value)
+        bucket["mieng_tom"] += _to_float(ws.cell(r, 14).value)
+        bucket["mieng_thit"] += _to_float(ws.cell(r, 15).value)
+        bucket["rev"] += rev_4
+        bucket["debt"] += _to_float((legacy_week_data or {}).get(ma, {}).get("debt", 0.0))
+
+        tot_banh = hb + hd + pt + sw
+        ngay_kd = legacy_days.get(ma, 0)
+        if ngay_kd > 0 and tot_banh > 0:
+            avg_lists[sup_key].append(tot_banh / ngay_kd)
+
+    for sup_key, vals in avg_lists.items():
+        if vals and sup_key in agg:
+            agg[sup_key]["avg"] = sum(vals) / len(vals)
+
+    if legacy_week_data:
+        for ma, wd in legacy_week_data.items():
+            st = stores.get(ma)
+            if st and st["ql"] in SUPPORTER_BY_KEY and st["ql"] not in agg:
+                cached_debt = _to_float(wd.get("debt", 0.0))
+                if cached_debt > 0:
+                    agg[st["ql"]] = {
+                        "hamburger": 0.0, "hotdog": 0.0, "pita": 0.0, "sandwich": 0.0,
+                        "avg": 0.0, "bo_th": 0.0, "mieng_ga": 0.0, "mieng_tom": 0.0,
+                        "mieng_thit": 0.0, "rev": 0.0, "debt": cached_debt,
+                    }
+    return agg
+
+
 def _read_supporter_dashboard_state(
     wb_val: openpyxl.Workbook,
     slots: List[dict],
@@ -941,7 +1114,7 @@ def _read_supporter_dashboard_state(
             # Format gốc BC_TONG NQ_Tuan45 9-15.xlsx
             c0 = 4 if sname == "5. KV Duyên" else 1
             for r in range(2, 8):
-                lbl = ws.cell(r, c0).value
+                lbl = _resolve_formula_value(wb_val, ws, ws_f, r, c0)
                 if not lbl:
                     continue
                 m_ym = re.search(r"(\d{1,2})/(\d{4})", str(lbl))
@@ -951,17 +1124,17 @@ def _read_supporter_dashboard_state(
                 if sidx:
                     rev_col = c0 + sidx
                     sup_state["weeks"][sidx] = {
-                        "hamburger": _to_float(ws.cell(r, c0 + 2).value),
-                        "hotdog": _to_float(ws.cell(r, c0 + 3).value),
-                        "pita": _to_float(ws.cell(r, c0 + 4).value),
-                        "sandwich": _to_float(ws.cell(r, c0 + 5).value),
-                        "avg": _to_float(ws.cell(r, c0 + 6).value),
-                        "bo_th": _to_float(ws.cell(r, c0 + 7).value),
-                        "mieng_ga": _to_float(ws.cell(r, c0 + 8).value),
-                        "mieng_tom": _to_float(ws.cell(r, c0 + 9).value),
-                        "mieng_thit": _to_float(ws.cell(r, c0 + 10).value),
-                        "rev": _to_float(ws.cell(12, rev_col).value),
-                        "debt": _to_float(ws.cell(14 if sname == "5. KV Duyên" else 15, rev_col).value),
+                        "hamburger": _to_float(_resolve_formula_value(wb_val, ws, ws_f, r, c0 + 2)),
+                        "hotdog": _to_float(_resolve_formula_value(wb_val, ws, ws_f, r, c0 + 3)),
+                        "pita": _to_float(_resolve_formula_value(wb_val, ws, ws_f, r, c0 + 4)),
+                        "sandwich": _to_float(_resolve_formula_value(wb_val, ws, ws_f, r, c0 + 5)),
+                        "avg": _to_float(_resolve_formula_value(wb_val, ws, ws_f, r, c0 + 6)),
+                        "bo_th": _to_float(_resolve_formula_value(wb_val, ws, ws_f, r, c0 + 7)),
+                        "mieng_ga": _to_float(_resolve_formula_value(wb_val, ws, ws_f, r, c0 + 8)),
+                        "mieng_tom": _to_float(_resolve_formula_value(wb_val, ws, ws_f, r, c0 + 9)),
+                        "mieng_thit": _to_float(_resolve_formula_value(wb_val, ws, ws_f, r, c0 + 10)),
+                        "rev": _to_float(_resolve_formula_value(wb_val, ws, ws_f, 12, rev_col)),
+                        "debt": _to_float(_resolve_formula_value(wb_val, ws, ws_f, 14 if sname in ("5. KV Duyên", "7.KV Quỳnh") else 15, rev_col)),
                     }
             # Cùng kỳ năm trước (row 9)
             sup_state["prev_year_prod"] = {
@@ -988,151 +1161,36 @@ def _read_supporter_dashboard_state(
     return state, detected_ym
 
 
-def _read_existing_history(wb_val: openpyxl.Workbook) -> List[list]:
-    if "LichSuBaoCao(tong_hop)" not in wb_val.sheetnames:
-        return []
-    ws = wb_val["LichSuBaoCao(tong_hop)"]
-    if ws.max_row < 2:
-        return []
-    hdr = [ws.cell(1, c).value for c in range(1, len(HISTORY_HEADERS) + 1)]
-    if hdr[0] != "Năm":
-        return []
-    rows = []
-    for r in range(2, ws.max_row + 1):
-        vals = [ws.cell(r, c).value for c in range(1, len(HISTORY_HEADERS) + 1)]
-        if vals[0] is not None and vals[9] is not None:
-            rows.append(vals)
-    return rows
-
-
-def _aggregate_history_for_dash(
-    history_rows: List[list],
-    slots: List[dict],
-    target_year: int,
-    target_month: int,
-) -> dict:
-    """
-    Tổng hợp số liệu các tuần thuộc (target_year, target_month) từ LichSuBaoCao(tong_hop)
-    theo từng quản lý để khôi phục đầy đủ các tuần đã báo cáo ngay cả khi file trước chưa lưu cache công thức từ Excel.
-    """
-    agg: Dict[str, Dict[int, dict]] = {}
-    avg_lists: Dict[Tuple[str, int], List[float]] = defaultdict(list)
-
-    for rw in history_rows:
-        if len(rw) < 25:
-            continue
-        try:
-            ry = int(round(_to_float(rw[0])))
-            rm = int(round(_to_float(rw[1])))
-        except Exception:
-            continue
-        if ry != target_year or rm != target_month:
-            continue
-
-        sidx = _match_slot_from_label(str(rw[3] or ""), slots)
-        sup_key = norm_supporter(rw[7])
-        if not sidx or sup_key not in SUPPORTER_BY_KEY:
-            continue
-
-        sup_weeks = agg.setdefault(sup_key, {})
-        bucket = sup_weeks.setdefault(
-            sidx,
-            {
-                "hamburger": 0.0,
-                "hotdog": 0.0,
-                "pita": 0.0,
-                "sandwich": 0.0,
-                "avg": 0.0,
-                "bo_th": 0.0,
-                "mieng_ga": 0.0,
-                "mieng_tom": 0.0,
-                "mieng_thit": 0.0,
-                "rev": 0.0,
-                "debt": 0.0,
-            },
-        )
-        bucket["hamburger"] += _to_float(rw[15])
-        bucket["hotdog"] += _to_float(rw[16])
-        bucket["pita"] += _to_float(rw[17])
-        bucket["sandwich"] += _to_float(rw[18])
-        bucket["bo_th"] += _to_float(rw[19])
-        bucket["mieng_ga"] += _to_float(rw[20])
-        bucket["mieng_tom"] += _to_float(rw[21])
-        bucket["mieng_thit"] += _to_float(rw[22])
-        bucket["rev"] += _to_float(rw[23])
-        bucket["debt"] += _to_float(rw[24])
-
-        ngay_kd = _to_float(rw[12])
-        tot_banh = _to_float(rw[13])
-        row_avg = (tot_banh / ngay_kd) if (ngay_kd > 0 and tot_banh > 0) else _to_float(rw[14])
-        if row_avg > 0:
-            avg_lists[(sup_key, sidx)].append(row_avg)
-
-    for (sup_key, sidx), vals in avg_lists.items():
-        if vals:
-            agg[sup_key][sidx]["avg"] = sum(vals) / len(vals)
-
-    return agg
-
-
 def load_base_workbook_state(base_path: str, year: int, month: int, weekly_info: dict) -> dict:
-    """Đọc toàn bộ trạng thái từ file báo cáo tháng gốc để chuẩn bị gộp/làm mới."""
+    """Đọc toàn bộ trạng thái từ file báo cáo tháng gốc và danh mục Ds_nhuong_quyen trong BC_TONG_base.xlsx."""
     wb_val = openpyxl.load_workbook(base_path, data_only=True)
     wb_form = openpyxl.load_workbook(base_path, data_only=False)
     slots = get_month_week_slots(year, month)
 
     legacy_names, legacy_kv, legacy_days, legacy_week_data = _read_legacy_store_info(wb_val)
     dash_state, detected_ym = _read_supporter_dashboard_state(wb_val, slots, year, month, wb_form=wb_form)
-    history_rows = _read_existing_history(wb_val)
 
-    # Khôi phục các tuần đã có trong LichSuBaoCao(tong_hop) khi ô công thức trên dashboard chưa có cached value
-    hist_dash = _aggregate_history_for_dash(history_rows, slots, year, month)
-    for sup in SUPPORTERS:
-        sk = sup["key"]
-        for sidx, h_data in hist_dash.get(sk, {}).items():
-            cur = dash_state[sk]["weeks"].get(sidx)
-            is_empty = (
-                cur is None
-                or cur.get("_uncached", False)
-                or (
-                    cur.get("hamburger", 0.0) == 0.0
-                    and cur.get("hotdog", 0.0) == 0.0
-                    and cur.get("pita", 0.0) == 0.0
-                    and cur.get("sandwich", 0.0) == 0.0
-                    and cur.get("rev", 0.0) == 0.0
-                    and cur.get("debt", 0.0) == 0.0
-                )
-            )
-            if is_empty:
-                dash_state[sk]["weeks"][sidx] = dict(h_data)
-
-    for st in dash_state.values():
-        for wk in st["weeks"].values():
-            wk.pop("_uncached", None)
-
-    # Đọc Ds_nhuong_quyen
+    # Chỉ đọc danh mục NQ từ sheet Ds_nhuong_quyen trong templates/BC_TONG_base.xlsx
     stores: "OrderedDict[str, dict]" = OrderedDict()
-    ds_name = "Ds_nhuong_quyen" if "Ds_nhuong_quyen" in wb_val.sheetnames else ("DSNQ" if "DSNQ" in wb_val.sheetnames else None)
-    if ds_name:
-        ws_ds = wb_val[ds_name]
-        gn_col = _find_gom_nhom_col(ws_ds)
-        for r in range(2, ws_ds.max_row + 1):
-            ql_raw = ws_ds.cell(r, 1).value
-            ma_raw = ws_ds.cell(r, 2).value
-            ten_raw = ws_ds.cell(r, 3).value
-            act_raw = ws_ds.cell(r, 4).value
-            # Col F nếu đã được tool trước ghi Khu vực/Tỉnh
-            kv_raw = ws_ds.cell(r, 6).value if ws_ds.max_column >= 6 else None
-            gn_raw = ws_ds.cell(r, gn_col).value if gn_col else None
+    tpl_path = DEFAULT_TEMPLATE if os.path.exists(DEFAULT_TEMPLATE) else base_path
+    wb_tpl = openpyxl.load_workbook(tpl_path, read_only=True, data_only=True)
+    tpl_ds_name = "Ds_nhuong_quyen" if "Ds_nhuong_quyen" in wb_tpl.sheetnames else ("DSNQ" if "DSNQ" in wb_tpl.sheetnames else None)
+    if tpl_ds_name:
+        ws_tpl = wb_tpl[tpl_ds_name]
+        tpl_gn_col = _find_gom_nhom_col(ws_tpl)
+        for r in range(2, ws_tpl.max_row + 1):
+            ql_raw = ws_tpl.cell(r, 1).value
+            ma_raw = ws_tpl.cell(r, 2).value
+            ten_raw = ws_tpl.cell(r, 3).value
+            act_raw = ws_tpl.cell(r, 4).value
+            gn_raw = ws_tpl.cell(r, tpl_gn_col).value if tpl_gn_col else None
             if not ma_raw:
                 continue
             ma = norm_code(ma_raw)
             ql = norm_supporter(ql_raw)
             ten = (str(ten_raw).strip() if ten_raw else "") or weekly_info["names"].get(ma, "") or legacy_names.get(ma, "")
-            kv = (str(kv_raw).strip() if kv_raw else "") or legacy_kv.get(ma, "")
             act = _parse_bool_active(act_raw)
             if act is None:
-                # Lần đầu chuyển từ cột D trống: Active nếu có đơn tuần này hoặc tuần trước > 0
                 has_curr = ma in weekly_info["pivot"]
                 has_prev = legacy_week_data.get(ma, {}).get("total", 0) > 0
                 act = bool(has_curr or has_prev)
@@ -1140,83 +1198,27 @@ def load_base_workbook_state(base_path: str, year: int, month: int, weekly_info:
                 "ql": ql,
                 "ma": ma,
                 "ten": ten,
-                "active": act,
-                "kv": kv or "Khác",
+                "active": bool(act),
+                "kv": legacy_kv.get(ma, "Khác"),
                 "group": _norm_group_id(gn_raw),
                 "is_new": False,
             }
-
-    # Luôn đồng bộ trạng thái hoạt động, quản lý & Gom nhóm từ BC_TONG_base.xlsx (nếu base_path là file tuần khác)
-    if os.path.exists(DEFAULT_TEMPLATE) and os.path.abspath(base_path) != os.path.abspath(DEFAULT_TEMPLATE):
-        wb_tpl = openpyxl.load_workbook(DEFAULT_TEMPLATE, read_only=True, data_only=True)
-        tpl_ds_name = "Ds_nhuong_quyen" if "Ds_nhuong_quyen" in wb_tpl.sheetnames else ("DSNQ" if "DSNQ" in wb_tpl.sheetnames else None)
-        if tpl_ds_name:
-            tpl_codes = set()
-            ws_tpl = wb_tpl[tpl_ds_name]
-            tpl_gn_col = _find_gom_nhom_col(ws_tpl)
-            for r in range(2, ws_tpl.max_row + 1):
-                ql_raw = ws_tpl.cell(r, 1).value
-                ma_raw = ws_tpl.cell(r, 2).value
-                ten_raw = ws_tpl.cell(r, 3).value
-                act_raw = ws_tpl.cell(r, 4).value
-                gn_raw = ws_tpl.cell(r, tpl_gn_col).value if tpl_gn_col else None
-                if not ma_raw:
-                    continue
-                ma = norm_code(ma_raw)
-                tpl_codes.add(ma)
-                act = _parse_bool_active(act_raw)
-                gid = _norm_group_id(gn_raw)
-                if ma in stores:
-                    if act is not None:
-                        stores[ma]["active"] = act
-                    if ql_raw:
-                        stores[ma]["ql"] = norm_supporter(ql_raw)
-                    if tpl_gn_col:
-                        stores[ma]["group"] = gid
-                else:
-                    ten = (str(ten_raw).strip() if ten_raw else "") or weekly_info["names"].get(ma, "") or legacy_names.get(ma, "")
-                    stores[ma] = {
-                        "ql": norm_supporter(ql_raw),
-                        "ma": ma,
-                        "ten": ten,
-                        "active": bool(act) if act is not None else False,
-                        "kv": legacy_kv.get(ma, "Khác"),
-                        "group": gid,
-                        "is_new": False,
-                    }
-            if tpl_codes:
-                stores = OrderedDict((ma, st) for ma, st in stores.items() if ma in tpl_codes)
-        wb_tpl.close()
-
-    # Chỉ giữ lại các NQ đã lưu trong Ds_nhuong_quyen của BC_TONG_base.xlsx, bỏ qua các mã khác
-    history_rows = [rw for rw in history_rows if len(rw) >= 10 and norm_code(rw[9]) in stores]
+    wb_tpl.close()
 
     stores = _reorder_grouped_stores(stores)
 
-    # Nếu LichSuBaoCao(tong_hop) đang rỗng (lần đầu nâng cấp từ file gốc Tuan45),
-    # tự động seed dữ liệu Tuần 45 (nếu file gốc thuộc cùng tháng/năm) để tra cứu Thu hồi công nợ
-    if not history_rows and detected_ym == (year, month) and legacy_week_data:
-        # Tìm tuần có dữ liệu gần nhất trước tuần hiện tại trong dash_state
-        populated_slots = [sidx for sidx in sorted({s for st in dash_state.values() for s in st["weeks"]})
-                           if any(dash_state[sup["key"]]["weeks"].get(sidx, {}).get("hamburger", 0) > 0 for sup in SUPPORTERS)]
-        if populated_slots:
-            last_sidx = populated_slots[-1]
-            sl = slots[last_sidx - 1]
-            for ma, st in stores.items():
-                wd = legacy_week_data.get(ma)
-                if not wd:
-                    continue
-                kv_tong = get_kv_tong(st["ql"])
-                history_rows.append([
-                    year, month, sl["week_num"], sl["label"],
-                    sl["start_date"].strftime("%Y-%m-%d"), sl["end_date"].strftime("%Y-%m-%d"),
-                    kv_tong, st["ql"], st["kv"], ma, st["ten"],
-                    "Có" if st["active"] else "Không",
-                    wd["days"], wd["total"], round(wd["avg"], 2),
-                    wd["hamburger"], wd["hotdog"], wd["pita"], wd["sandwich"],
-                    wd["bo_th"], wd["mieng_ga"], wd["mieng_tom"], wd["mieng_thit"],
-                    wd["revenue"], wd["debt"],
-                ])
+    # Nếu file gốc là file xuất từ tool chưa mở/lưu bằng Excel (công thức chưa cache), khôi phục từ DuLieuTho(tuan_nay)
+    has_uncached = any(wk.get("_uncached") for st in dash_state.values() for wk in st["weeks"].values())
+    if has_uncached:
+        raw_dash = _aggregate_raw_sheet_for_dash(wb_val, stores, legacy_days, legacy_week_data=legacy_week_data)
+        for sk, st in dash_state.items():
+            for sidx, wk in st["weeks"].items():
+                if wk.get("_uncached") and sk in raw_dash:
+                    st["weeks"][sidx] = dict(raw_dash[sk])
+
+    for st in dash_state.values():
+        for wk in st["weeks"].values():
+            wk.pop("_uncached", None)
 
     wb_form.close()
     wb_val.close()
@@ -1224,7 +1226,6 @@ def load_base_workbook_state(base_path: str, year: int, month: int, weekly_info:
         "stores": stores,
         "dash_state": dash_state,
         "detected_ym": detected_ym,
-        "history_rows": history_rows,
         "legacy_days": legacy_days,
     }
 
@@ -1467,54 +1468,6 @@ def _style_line_chart(
         ser.marker.graphicalProperties.line.solidFill = "FFFFFF"
 
 
-def write_ds_nhuong_quyen(wb: openpyxl.Workbook, stores: OrderedDict) -> int:
-    ws = wb.create_sheet("Ds_nhuong_quyen")
-    ws.views.sheetView[0].showGridLines = True
-    headers = ["Quản lý", "Mã NQ", "NHƯỢNG QUYỀN", "Còn hoạt động?", "Trạng thái", "Khu vực / Tỉnh", "KV Tổng", "Gom nhóm"]
-    widths = [18, 12, 62, 16, 18, 18, 16, 12]
-    for idx, (h, w) in enumerate(zip(headers, widths), 1):
-        c = ws.cell(1, idx, h)
-        _style_cell(c, font=FONT_HDR, fill=FILL_NAVY,
-                    align=Alignment(horizontal="center", vertical="center", wrap_text=True))
-        ws.column_dimensions[get_column_letter(idx)].width = w
-    ws.row_dimensions[1].height = 28
-
-    group_color_map = {}
-    for row_idx, (ma, st) in enumerate(stores.items(), start=2):
-        kv_tong = get_kv_tong(st["ql"])
-        grp_fill = _get_group_fill(st.get("group", ""), group_color_map)
-        row_fill = grp_fill or (FILL_AMBER if st.get("is_new") else (FILL_ZEBRA if row_idx % 2 == 0 else FILL_WHITE))
-
-        _style_cell(ws.cell(row_idx, 1, st["ql"]), font=FONT_BOLD if st.get("is_new") else FONT_DATA, fill=row_fill,
-                    align=Alignment(horizontal="center", vertical="center"))
-        _style_cell(ws.cell(row_idx, 2, ma), font=FONT_BOLD, fill=row_fill,
-                    align=Alignment(horizontal="center", vertical="center"))
-        _style_cell(ws.cell(row_idx, 3, st["ten"]), font=FONT_DATA, fill=row_fill,
-                    align=Alignment(horizontal="left", vertical="center"))
-
-        # Col D lưu boolean TRUE/FALSE liên kết trực tiếp với Form Control CheckBox (ẩn chữ bằng ';;;')
-        c_act = ws.cell(row_idx, 4, bool(st["active"]))
-        _style_cell(c_act, font=FONT_DATA, fill=row_fill,
-                    align=Alignment(horizontal="center", vertical="center"), num_fmt=FMT_HIDDEN)
-
-        c_status = ws.cell(row_idx, 5, f'=IF(D{row_idx},"Đang hoạt động","Ngưng / Off")')
-        _style_cell(c_status, font=FONT_GREEN if st["active"] else FONT_MUTED,
-                    fill=FILL_GREEN if st["active"] else FILL_GREY,
-                    align=Alignment(horizontal="center", vertical="center"))
-
-        _style_cell(ws.cell(row_idx, 6, st["kv"]), font=FONT_DATA, fill=row_fill,
-                    align=Alignment(horizontal="center", vertical="center"))
-        _style_cell(ws.cell(row_idx, 7, kv_tong), font=FONT_DATA, fill=row_fill,
-                    align=Alignment(horizontal="center", vertical="center"))
-        _style_cell(ws.cell(row_idx, 8, st.get("group") or None), font=FONT_DATA, fill=row_fill,
-                    align=Alignment(horizontal="center", vertical="center"))
-        ws.row_dimensions[row_idx].height = 20
-
-    ws.freeze_panes = "A2"
-    ws.auto_filter.ref = f"A1:H{1 + len(stores)}"
-    return 1 + len(stores)
-
-
 def write_du_lieu_tho(wb: openpyxl.Workbook, weekly_info: dict, stores: OrderedDict) -> Tuple[int, dict]:
     ws = wb.create_sheet("DuLieuTho(tuan_nay)")
     pivot = weekly_info["pivot"]
@@ -1622,14 +1575,10 @@ def write_supporter_detail_sheet(
     slot: dict,
     year: int,
     month: int,
-    prev_week_label: Optional[str],
     legacy_days: dict,
-    ds_last_row: int,
     raw_last_data_row: int,
-    hist_last_row: int,
-    prev_banh_map: Optional[dict] = None,
 ) -> dict:
-    """Tạo sheet chi tiết tuần của từng quản lý với công thức động nối thẳng DuLieuTho, Ds_nhuong_quyen và LichSuBaoCao."""
+    """Tạo sheet chi tiết tuần của từng quản lý với công thức động nối thẳng DuLieuTho(tuan_nay)."""
     ws = wb.create_sheet(sup["detail"])
     ws.views.sheetView[0].showGridLines = True
 
@@ -1659,7 +1608,7 @@ def write_supporter_detail_sheet(
     _make_banner(
         ws, 18,
         f"CHI TIẾT DOANH SỐ TUẦN - QUẢN LÝ: {sup['key'].upper()} ({sup['kv']})",
-        f"{slot['label']}  |  Tháng {month:02d}/{year}  |  Dữ liệu tự động liên kết DuLieuTho(tuan_nay) & Ds_nhuong_quyen",
+        f"{slot['label']}  |  Tháng {month:02d}/{year}  |  Dữ liệu tự động liên kết DuLieuTho(tuan_nay)",
     )
 
     headers = [
@@ -1696,10 +1645,6 @@ def write_supporter_detail_sheet(
                     font=FONT_BOLD, fill=FILL_ICE, border=BORDER_TOTAL, num_fmt=FMT_INT)
     ws.row_dimensions[4].height = 24
 
-    ds_rng_ma = f"Ds_nhuong_quyen!$B$2:$B${ds_last_row}"
-    ds_rng_ten = f"Ds_nhuong_quyen!$C$2:$C${ds_last_row}"
-    ds_rng_act = f"Ds_nhuong_quyen!$D$2:$D${ds_last_row}"
-    ds_rng_kv = f"Ds_nhuong_quyen!$F$2:$F${ds_last_row}"
     raw_rng_ma = f"'DuLieuTho(tuan_nay)'!$A$2:$A${raw_last_data_row}"
 
     def _raw_lookup(col_letter: str, row_num: int) -> str:
@@ -1719,10 +1664,10 @@ def write_supporter_detail_sheet(
 
         _style_cell(ws.cell(r, 1, idx + 1), fill=fill, align=Alignment(horizontal="center", vertical="center"))
         _style_cell(ws.cell(r, 2, ma), font=FONT_BOLD, fill=fill, align=Alignment(horizontal="center", vertical="center"))
-        _style_cell(ws.cell(r, 3, f'=IFERROR(INDEX({ds_rng_ten},MATCH(B{r},{ds_rng_ma},0)),"")'), fill=fill)
-        _style_cell(ws.cell(r, 4, f'=IFERROR(INDEX({ds_rng_kv},MATCH(B{r},{ds_rng_ma},0)),"")'), fill=fill,
+        _style_cell(ws.cell(r, 3, st["ten"]), fill=fill)
+        _style_cell(ws.cell(r, 4, st["kv"]), fill=fill,
                     align=Alignment(horizontal="center", vertical="center"))
-        _style_cell(ws.cell(r, 5, f'=IF(IFERROR(INDEX({ds_rng_act},MATCH(B{r},{ds_rng_ma},0)),FALSE),"Đang hoạt động","Ngưng / Off")'),
+        _style_cell(ws.cell(r, 5, "Đang hoạt động" if st["active"] else "Ngưng / Off"),
                     fill=fill, align=Alignment(horizontal="center", vertical="center"))
         _style_cell(ws.cell(r, 6, ngay_kd), font=FONT_INPUT, fill=fill, num_fmt=FMT_INT,
                     align=Alignment(horizontal="center", vertical="center"))
@@ -1738,15 +1683,8 @@ def write_supporter_detail_sheet(
         _style_cell(ws.cell(r, 16, _raw_lookup(raw_col_map["mieng_thit"], r)), fill=fill, num_fmt=FMT_INT)
         _style_cell(ws.cell(r, 17, _raw_lookup(raw_col_map["rev"], r)), font=FONT_BOLD, fill=fill, num_fmt=FMT_INT)
 
-        if prev_week_label and hist_last_row >= 2:
-            debt_f = (
-                f"=ROUND(SUMIFS('LichSuBaoCao(tong_hop)'!$X$2:$X${hist_last_row},"
-                f"'LichSuBaoCao(tong_hop)'!$J$2:$J${hist_last_row},B{r},"
-                f"'LichSuBaoCao(tong_hop)'!$D$2:$D${hist_last_row},\"{prev_week_label}\")*0.96,0)"
-            )
-        else:
-            debt_f = "=0"
-        _style_cell(ws.cell(r, 18, debt_f), fill=fill, num_fmt=FMT_INT)
+        debt_val = round(weekly_info.get("debt", {}).get(ma, 0.0))
+        _style_cell(ws.cell(r, 18, debt_val), fill=fill, num_fmt=FMT_INT)
         ws.row_dimensions[r].height = 19
 
     # Block Tóm tắt KPI bên phải (Col T..U)
@@ -1777,9 +1715,9 @@ def write_supporter_detail_sheet(
     min_bq_display = f"{min_bq_name} ({round(min_bq_val)} phần)" if min_bq_val is not None else ""
 
     kpis = [
-        ("Tổng số cửa hàng", f'=COUNTIF(Ds_nhuong_quyen!$A$2:$A${ds_last_row},"{sup["key"]}")', FMT_INT),
-        ("Số lượng NQ hoạt động", f'=COUNTIFS(Ds_nhuong_quyen!$A$2:$A${ds_last_row},"{sup["key"]}",Ds_nhuong_quyen!$D$2:$D${ds_last_row},TRUE)', FMT_INT),
-        ("Số lượng NQ đang off", f'=COUNTIFS(Ds_nhuong_quyen!$A$2:$A${ds_last_row},"{sup["key"]}",Ds_nhuong_quyen!$D$2:$D${ds_last_row},FALSE)', FMT_INT),
+        ("Tổng số cửa hàng", f'=COUNTIF(B{start_row}:B{end_row},"<>")', FMT_INT),
+        ("Số lượng NQ hoạt động", f'=COUNTIF(E{start_row}:E{end_row},"Đang hoạt động")', FMT_INT),
+        ("Số lượng NQ đang off", f'=COUNTIF(E{start_row}:E{end_row},"Ngưng / Off")', FMT_INT),
         ("Số NQ có đơn tuần này", f'=COUNTIF(L{start_row}:L{end_row},">0")', FMT_INT),
         ("NQ BQ cao nhất", f'=IFERROR(INDEX(C{start_row}:C{end_row},MATCH(MAX(G{start_row}:G{end_row}),G{start_row}:G{end_row},0))&" ("&ROUND(MAX(G{start_row}:G{end_row}),0)&" phần)","")', None),
         ("NQ BQ thấp nhất (>0)", min_bq_display, None),
@@ -1888,19 +1826,10 @@ def write_supporter_detail_sheet(
     last_active_row = start_row
     for idx, st in enumerate(sup_stores):
         r = start_row + idx
-        prev_b = (prev_banh_map or {}).get(st["ma"], 0.0)
-        if st["ma"] in piv or prev_b > 0:
+        if st["ma"] in piv:
             last_active_row = r
         r_fill = _get_group_fill(st.get("group", ""), group_color_map) or (FILL_ZEBRA if r % 2 == 0 else FILL_WHITE)
-        if prev_week_label and hist_last_row >= 2:
-            prev_banh_f = (
-                f"=ROUND(SUMIFS('LichSuBaoCao(tong_hop)'!$N$2:$N${hist_last_row},"
-                f"'LichSuBaoCao(tong_hop)'!$J$2:$J${hist_last_row},B{r},"
-                f"'LichSuBaoCao(tong_hop)'!$D$2:$D${hist_last_row},\"{prev_week_label}\"),0)"
-            )
-        else:
-            prev_banh_f = "=0"
-        _style_cell(ws.cell(r, 26, prev_banh_f), fill=r_fill, num_fmt=FMT_INT)
+        _style_cell(ws.cell(r, 26, "=0"), fill=r_fill, num_fmt=FMT_INT)
         _style_cell(ws.cell(r, 27, f"=L{r}"), font=FONT_BOLD, fill=r_fill, num_fmt=FMT_INT)
         _style_cell(ws.cell(r, 28, f"=ROUND(AA{r}-Z{r},0)"), font=FONT_BOLD, fill=r_fill, num_fmt="+#,##0;-#,##0;0")
         _style_cell(
@@ -1969,7 +1898,6 @@ def _write_dashboard_sheet(
     reset_month: bool = False,
     detail_sheet_name: Optional[str] = None,
     prev_month_last_rev: float = 0.0,
-    ngoai_dm_info: Optional[dict] = None,
     has_curr_orders: bool = True,
 ):
     ws = wb.create_sheet(sheet_name)
@@ -2163,8 +2091,8 @@ def _write_dashboard_sheet(
     _style_cell(ws.cell(18, 8, "=ROUND(SUM(B18:G18),0)"), font=FONT_BOLD, fill=FILL_ICE, num_fmt=FMT_INT)
     _style_cell(ws.cell(18, 9, "=ROUND(IFERROR(H18/H15,0),2)"), font=FONT_BOLD, fill=FILL_ICE, num_fmt=FMT_PCT)
 
-    # ---- BẢNG 3: KPI CỬA HÀNG (LIÊN KẾT CHECKBOX Ds_nhuong_quyen) (Row 20..27) ----
-    _style_cell(ws.cell(20, 1, "TRẠNG THÁI CỬA HÀNG (THEO Ds_nhuong_quyen)"), font=FONT_HDR, fill=FILL_NAVY,
+    # ---- BẢNG 3: KPI CỬA HÀNG (Row 20..27) ----
+    _style_cell(ws.cell(20, 1, "TRẠNG THÁI CỬA HÀNG"), font=FONT_HDR, fill=FILL_NAVY,
                 align=Alignment(horizontal="left", vertical="center", wrap_text=True))
     for mc in range(2, 6):
         _style_cell(ws.cell(20, mc, "GIÁ TRỊ" if mc == 2 else None), font=FONT_HDR, fill=FILL_NAVY,
@@ -2176,45 +2104,36 @@ def _write_dashboard_sheet(
     ws.merge_cells("F20:I20")
     ws.row_dimensions[20].height = 28
 
-    ds_end = ws.parent["Ds_nhuong_quyen"].max_row
-    ds_ql = f"Ds_nhuong_quyen!$A$2:$A${ds_end}"
-    ds_act = f"Ds_nhuong_quyen!$D$2:$D${ds_end}"
-    ds_kv = f"Ds_nhuong_quyen!$G$2:$G${ds_end}"
-
     if level == "supporter":
         kpi_rows = [
-            ("Tổng số cửa hàng", f'=COUNTIF({ds_ql},"{sup_key}")', FMT_INT, "Tính theo Ds_nhuong_quyen"),
-            ("Số lượng NQ hoạt động", f'=COUNTIFS({ds_ql},"{sup_key}",{ds_act},TRUE)', FMT_INT, "Tự động cập nhật khi tick Checkbox"),
-            ("Số lượng NQ đang off", f'=COUNTIFS({ds_ql},"{sup_key}",{ds_act},FALSE)', FMT_INT, "Tự động cập nhật khi bỏ tick Checkbox"),
+            ("Tổng số cửa hàng", f"='{detail_sheet_name}'!U4", FMT_INT, "Theo sheet chi tiết"),
+            ("Số lượng NQ hoạt động", f"='{detail_sheet_name}'!U5", FMT_INT, "Theo sheet chi tiết"),
+            ("Số lượng NQ đang off", f"='{detail_sheet_name}'!U6", FMT_INT, "Theo sheet chi tiết"),
             ("Số NQ có đơn tuần này", f"='{detail_sheet_name}'!U7", FMT_INT, "Theo dữ liệu tuần đang chọn"),
             ("NQ BQ cao nhất tuần", f"='{detail_sheet_name}'!U8", None, "Theo sheet chi tiết"),
             ("NQ BQ thấp nhất (>0)", f"='{detail_sheet_name}'!U9", None, "Theo sheet chi tiết"),
             ("BQ trung bình tuần (>0)", f"='{detail_sheet_name}'!U10", FMT_DEC, "Theo sheet chi tiết"),
         ]
     elif level == "region":
-        kv_name = "KV HCM" if "HCM" in sheet_name else "KV Tỉnh"
         kpi_rows = [
-            ("Tổng số cửa hàng", f'=COUNTIF({ds_kv},"{kv_name}")', FMT_INT, "Tính theo Ds_nhuong_quyen"),
-            ("Số lượng NQ hoạt động", f'=COUNTIFS({ds_kv},"{kv_name}",{ds_act},TRUE)', FMT_INT, "Liên kết Checkbox Ds_nhuong_quyen"),
-            ("Số lượng NQ đang off", f'=COUNTIFS({ds_kv},"{kv_name}",{ds_act},FALSE)', FMT_INT, "Liên kết Checkbox Ds_nhuong_quyen"),
+            ("Tổng số cửa hàng", "=" + "+".join(f"'{cs}'!B21" for cs in child_sheets), FMT_INT, "Cộng từ các quản lý trong KV"),
+            ("Số lượng NQ hoạt động", "=" + "+".join(f"'{cs}'!B22" for cs in child_sheets), FMT_INT, "Cộng từ các quản lý trong KV"),
+            ("Số lượng NQ đang off", "=" + "+".join(f"'{cs}'!B23" for cs in child_sheets), FMT_INT, "Cộng từ các quản lý trong KV"),
             ("Số NQ có đơn tuần này", "=" + "+".join(f"'{cs}'!B24" for cs in child_sheets), FMT_INT, "Cộng từ các quản lý trong KV"),
             ("BQ trung bình tuần", f"=G{3 + current_slot_idx}", FMT_DEC, "Trung bình cộng các quản lý"),
         ]
     else:
         # Dashboard Tổng
         kpi_rows = [
-            ("Tổng số cửa hàng (trong DM)", f'=COUNTIFS({ds_ql},"<>",{ds_ql},"<>Ngoài danh mục")', FMT_INT, "Tổng HCM + Tỉnh"),
-            ("Số lượng NQ hoạt động", f'=COUNTIFS({ds_ql},"<>",{ds_ql},"<>Ngoài danh mục",{ds_act},TRUE)', FMT_INT, "Liên kết Checkbox Ds_nhuong_quyen"),
-            ("Số lượng NQ đang off", f'=COUNTIFS({ds_ql},"<>",{ds_ql},"<>Ngoài danh mục",{ds_act},FALSE)', FMT_INT, "Liên kết Checkbox Ds_nhuong_quyen"),
-            ("Số NQ Ngoài danh mục", f'=COUNTIF({ds_ql},"Ngoài danh mục")', FMT_INT, "Cần gán Quản lý ở Ds_nhuong_quyen"),
+            ("Tổng số cửa hàng (trong DM)", "=" + "+".join(f"'{cs}'!B21" for cs in child_sheets), FMT_INT, "Tổng HCM + Tỉnh"),
+            ("Số lượng NQ hoạt động", "=" + "+".join(f"'{cs}'!B22" for cs in child_sheets), FMT_INT, "Tổng HCM + Tỉnh"),
+            ("Số lượng NQ đang off", "=" + "+".join(f"'{cs}'!B23" for cs in child_sheets), FMT_INT, "Tổng HCM + Tỉnh"),
             ("Số NQ có đơn tuần này", "=" + "+".join(f"'{cs}'!B24" for cs in child_sheets), FMT_INT, "Trong danh mục 2 KV"),
-            ("Doanh thu Ngoài danh mục (tuần)", ngoai_dm_info.get("rev", 0.0) if ngoai_dm_info else 0.0, FMT_INT,
-             f"Mã: {', '.join(ngoai_dm_info.get('codes', []))}" if ngoai_dm_info and ngoai_dm_info.get("codes") else "Không phát sinh"),
-            ("Tổng doanh thu toàn hệ thống (tuần)", f"=INDEX(B15:G15,1,{current_slot_idx})+B26", FMT_INT, "Khớp với DuLieuTho(tuan_nay)!F (đã +4%)"),
+            ("Tổng doanh thu toàn hệ thống (tuần)", f"=INDEX(B15:G15,1,{current_slot_idx})", FMT_INT, "Khớp với DuLieuTho(tuan_nay)!F (đã +4%)"),
         ]
 
     for idx, (lbl, val, fmt, note) in enumerate(kpi_rows, start=21):
-        fill = FILL_AMBER if ("Ngoài danh mục" in lbl and ngoai_dm_info and ngoai_dm_info.get("codes")) else (FILL_ZEBRA if idx % 2 == 0 else FILL_WHITE)
+        fill = FILL_ZEBRA if idx % 2 == 0 else FILL_WHITE
         _style_cell(ws.cell(idx, 1, lbl), font=FONT_BOLD, fill=fill,
                     align=Alignment(horizontal="left", vertical="center"))
         val_align = Alignment(horizontal="right" if fmt else "left", vertical="center", wrap_text=True)
@@ -2298,89 +2217,6 @@ def _write_dashboard_sheet(
         show_legend=True,
     )
     ws.add_chart(c4, "E50")
-
-
-def write_lich_su_bao_cao(
-    wb: openpyxl.Workbook,
-    existing_history: List[list],
-    stores: OrderedDict,
-    weekly_info: dict,
-    slot: dict,
-    year: int,
-    month: int,
-    prev_week_label: Optional[str],
-    future_labels: Optional[set] = None,
-) -> int:
-    """Ghi sheet LichSuBaoCao(tong_hop): bảo toàn dữ liệu cũ và cập nhật/append tuần đang xử lý."""
-    ws = wb.create_sheet("LichSuBaoCao(tong_hop)")
-    widths = [8, 8, 9, 24, 12, 12, 12, 14, 16, 11, 36, 13, 10, 13, 14, 12, 11, 11, 14, 14, 12, 12, 12, 17, 19]
-    for col_idx, (h, w) in enumerate(zip(HISTORY_HEADERS, widths), 1):
-        _style_cell(ws.cell(1, col_idx, h), font=FONT_HDR, fill=FILL_NAVY,
-                    align=Alignment(horizontal="center", vertical="center", wrap_text=True))
-        ws.column_dimensions[get_column_letter(col_idx)].width = w
-    ws.row_dimensions[1].height = 32
-
-    # Lập index doanh thu tuần trước theo mã NQ để tính Thu hồi công nợ (= Doanh thu tuần trước - 4%)
-    prev_rev_by_code = {}
-    if prev_week_label:
-        for rw in existing_history:
-            if len(rw) >= 24 and str(rw[3]) == prev_week_label:
-                prev_rev_by_code[norm_code(rw[9])] = _to_float(rw[23])
-
-    # Xóa các dòng trùng (Năm, Tháng, Nhãn tuần) và các tuần sau tuần đang chọn trong cùng tháng
-    drop_labels = {slot["label"]} | set(future_labels or ())
-    filtered_history = [
-        rw for rw in existing_history
-        if not (rw[0] == year and rw[1] == month and str(rw[3]) in drop_labels)
-    ]
-
-    piv = weekly_info["pivot"]
-    revs = weekly_info["revenue"]
-    days_map = weekly_info["days"]
-
-    new_rows = []
-    for ma, st in stores.items():
-        p = piv.get(ma, {})
-        has_order = ma in piv
-        ngay_kd = (days_map.get(ma) or slot["days_count"]) if has_order else 0
-        hb = round(float(p.get("1001", 0.0)))
-        hd = round(float(p.get("1004", 0.0)))
-        pt = round(float(p.get("1003", 0.0)))
-        sw = round(float(p.get("1002", 0.0)) / 2.0)
-        tot = hb + hd + pt + sw
-        avg = round(tot / ngay_kd) if ngay_kd > 0 else 0
-        bo = round(float(p.get("1214", 0.0)))
-        ga = round(float(p.get("1200", 0.0)))
-        tom = round(float(p.get("1203", 0.0)))
-        thit = round(float(p.get("1201", 0.0)))
-        rv = round(revs.get(ma, 0.0) * 1.04)
-        debt = round(prev_rev_by_code.get(ma, 0.0) * 0.96)
-        kv_tong = get_kv_tong(st["ql"])
-
-        new_rows.append([
-            year, month, slot["week_num"], slot["label"],
-            slot["start_date"].strftime("%Y-%m-%d"), slot["end_date"].strftime("%Y-%m-%d"),
-            kv_tong, st["ql"], st["kv"], ma, st["ten"],
-            "Có" if st["active"] else "Không",
-            ngay_kd, tot, avg,
-            hb, hd, pt, sw, bo, ga, tom, thit, rv, debt,
-        ])
-
-    all_rows = filtered_history + new_rows
-    for idx, rw in enumerate(all_rows, start=2):
-        fill = FILL_ZEBRA if idx % 2 == 0 else FILL_WHITE
-        for col_idx, val in enumerate(rw, 1):
-            fmt = None
-            if col_idx in (13, 14, 16, 17, 18, 20, 21, 22, 23, 24, 25):
-                fmt = FMT_INT
-            elif col_idx in (15, 19):
-                fmt = FMT_DEC
-            _style_cell(ws.cell(idx, col_idx, val), fill=fill, num_fmt=fmt)
-        ws.row_dimensions[idx].height = 19
-
-    ws.freeze_panes = "L2"
-    ws.auto_filter.ref = f"A1:{get_column_letter(len(HISTORY_HEADERS))}{1 + len(all_rows)}"
-    return 1 + len(all_rows)
 
 
 # --------------------------------------------------------------------------------------
@@ -2659,15 +2495,16 @@ def generate_monthly_report(
         slot = dict(slot)
         slot["days_count"] = int(operating_days_override)
 
-    # Thu thập từ vựng từ file gốc để khôi phục tên tiếng Việt nếu file nguồn bị mất dấu '?'
+    # Thu thập từ vựng từ file gốc và BC_TONG_base.xlsx để khôi phục tên tiếng Việt nếu file nguồn bị mất dấu '?'
     harvest_texts: List[str] = []
-    if os.path.exists(base_path):
-        wb_h = openpyxl.load_workbook(base_path, read_only=True, data_only=True)
-        for sname in ("Ds_nhuong_quyen", "ListNQ", "6. Duyên", "8. Quỳnh", "10.CƯỜNG", "12.THẾ", "14.TUYẾT"):
-            if sname in wb_h.sheetnames:
-                for row in wb_h[sname].iter_rows(max_row=200, values_only=True):
-                    harvest_texts.extend(v for v in row if isinstance(v, str))
-        wb_h.close()
+    for h_path in {base_path, DEFAULT_TEMPLATE}:
+        if h_path and os.path.exists(h_path):
+            wb_h = openpyxl.load_workbook(h_path, read_only=True, data_only=True)
+            for sname in ("Ds_nhuong_quyen", "ListNQ", "6. Duyên", "8. Quỳnh", "10.CƯỜNG", "12.THẾ", "14.TUYẾT"):
+                if sname in wb_h.sheetnames:
+                    for row in wb_h[sname].iter_rows(max_row=200, values_only=True):
+                        harvest_texts.extend(v for v in row if isinstance(v, str))
+            wb_h.close()
 
     df, weekly_info = load_weekly_inputs(weekly_path, harvest_texts, target_year=year, target_month=month)
     base_state = load_base_workbook_state(base_path, year, month, weekly_info)
@@ -2675,48 +2512,25 @@ def generate_monthly_report(
     # Chỉ đếm và tổng hợp các NQ đã lưu trong sheet Ds_nhuong_quyen của BC_TONG_base.xlsx
     allowed_codes = set(stores.keys())
     df = df[df["ma_kh"].map(norm_code).isin(allowed_codes)].copy()
-    for dkey in ("pivot", "revenue", "days", "names"):
+    for dkey in ("pivot", "revenue", "days", "names", "debt"):
         weekly_info[dkey] = {k: v for k, v in weekly_info[dkey].items() if norm_code(k) in allowed_codes}
     _apply_group_value_split(stores, weekly_info)
     dash_state = base_state["dash_state"]
     detected_ym = base_state["detected_ym"]
-    existing_history = base_state["history_rows"]
 
     # Quy tắc reset đầu tháng: nếu tuần 1 của tháng HOẶC khác tháng/năm với báo cáo gốc -> xóa sạch dữ liệu tuần cũ
     reset_month = (slot_idx == 1) or (detected_ym is not None and detected_ym != (year, month))
 
-    # Nhãn tuần trước (trong cùng tháng hoặc cuối tháng trước trong LichSuBaoCao)
-    prev_week_label: Optional[str] = None
     prev_month_rev_by_sup = defaultdict(float)
-    if slot_idx > 1:
-        prev_week_label = slots[slot_idx - 2]["label"]
-    elif existing_history:
-        # Tìm tuần gần nhất trong LichSuBaoCao trước (year, month)
-        prior = sorted({(int(r[0]), int(r[1]), int(r[2]), str(r[3])) for r in existing_history
-                        if (int(r[0]), int(r[1])) < (year, month)})
-        if prior:
-            prev_week_label = prior[-1][3]
-            for r in existing_history:
-                if str(r[3]) == prev_week_label:
-                    prev_month_rev_by_sup[norm_supporter(r[7])] += _to_float(r[23])
 
-    # Xây dựng workbook mới sạch 16 sheet
+    # Xây dựng workbook mới sạch 14 sheet (không có Ds_nhuong_quyen và LichSuBaoCao(tong_hop))
     wb = openpyxl.Workbook()
     wb.remove(wb.active)
 
-    # 1. Ghi Ds_nhuong_quyen, DuLieuTho(tuan_nay), LichSuBaoCao(tong_hop) trước (hoặc sắp xếp lại thứ tự tab sau)
-    ds_last_row = write_ds_nhuong_quyen(wb, stores)
+    # 1. Ghi DuLieuTho(tuan_nay)
     raw_last_data_row, raw_col_map = write_du_lieu_tho(wb, weekly_info, stores)
-    future_labels = {sl["label"] for sl in slots if sl["slot_idx"] > slot_idx}
-    hist_last_row = write_lich_su_bao_cao(wb, existing_history, stores, weekly_info, slot, year, month, prev_week_label, future_labels=future_labels)
 
     # 2. Ghi 5 sheet chi tiết quản lý
-    prev_banh_map = {}
-    if prev_week_label:
-        for rw in existing_history:
-            if len(rw) >= 14 and str(rw[3]) == prev_week_label:
-                prev_banh_map[norm_code(rw[9])] = _to_float(rw[13])
-
     for sup in SUPPORTERS:
         write_supporter_detail_sheet(
             wb=wb,
@@ -2727,12 +2541,8 @@ def generate_monthly_report(
             slot=slot,
             year=year,
             month=month,
-            prev_week_label=prev_week_label,
             legacy_days=base_state["legacy_days"],
-            ds_last_row=ds_last_row,
             raw_last_data_row=raw_last_data_row,
-            hist_last_row=hist_last_row,
-            prev_banh_map=prev_banh_map,
         )
 
     # 3. Ghi 5 Dashboard quản lý
@@ -2784,8 +2594,6 @@ def generate_monthly_report(
     )
 
     # 5. Ghi Dashboard Tổng
-    ngoai_codes = [ma for ma, st in stores.items() if st["ql"] == NGOAI_DM and ma in weekly_info["pivot"]]
-    ngoai_rev = sum(round(weekly_info["revenue"].get(ma, 0.0) * 1.04) for ma in ngoai_codes)
     _write_dashboard_sheet(
         wb=wb,
         sheet_name="1.Dashboard Tổng",
@@ -2797,10 +2605,9 @@ def generate_monthly_report(
         level="total",
         child_sheets=["2.Dashboard KV HCM", "3.Dashboard KV Tỉnh"],
         reset_month=reset_month,
-        ngoai_dm_info={"codes": ngoai_codes, "rev": ngoai_rev},
     )
 
-    # Sắp xếp đúng thứ tự 16 sheet chuẩn
+    # Sắp xếp đúng thứ tự 14 sheet chuẩn
     desired_order = [
         "1.Dashboard Tổng", "2.Dashboard KV HCM", "3.Dashboard KV Tỉnh",
         "5. KV Duyên", "6. Duyên",
@@ -2808,18 +2615,15 @@ def generate_monthly_report(
         "9.KVCường", "10.CƯỜNG",
         "11.KVThế", "12.THẾ",
         "13.KVTuyết", "14.TUYẾT",
-        "Ds_nhuong_quyen", "DuLieuTho(tuan_nay)", "LichSuBaoCao(tong_hop)",
+        "DuLieuTho(tuan_nay)",
     ]
     wb._sheets = [wb[name] for name in desired_order]
 
-    # Lưu file + chèn Form Control CheckBox thật cho Ds_nhuong_quyen
+    # Lưu file
     out_file = out_path or os.path.join(DEFAULT_OUT_DIR, build_output_filename(slot, year, month))
     out_file = knh._safe_save_path(out_file)
     os.makedirs(os.path.dirname(os.path.abspath(out_file)), exist_ok=True)
     wb.save(out_file)
-
-    row_states = [(idx, bool(st["active"])) for idx, st in enumerate(stores.values(), start=2)]
-    inject_form_checkboxes(out_file, "Ds_nhuong_quyen", row_states)
 
     summary = {
         "out_file": out_file,

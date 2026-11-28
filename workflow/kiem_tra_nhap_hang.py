@@ -18,6 +18,8 @@ import argparse
 import os
 import re
 import sys
+import tempfile
+import zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from viet_restore import Restorer, detect_encoding, to_unicode  # noqa: E402
@@ -77,9 +79,8 @@ DUONG_KG_PER_KG_SUA = 1100 / 1100             # 1.1kg đường / 1.1kg sữa b�
 # --------------------------------------------------------------------------------------
 # ĐỌC DỮ LIỆU
 # --------------------------------------------------------------------------------------
-def load_weekly_report(path):
-    """Đọc báo cáo thô .xls -> (DataFrame chi tiết, pivot {mã KH: {mã HH: tổng SL}}).
-    Bỏ các dòng 'Total'. Tên cột đặt theo vị trí vì file .xls hay lỗi mã hóa tiếng Việt."""
+def _read_single_weekly_df(path):
+    """Đọc 1 file báo cáo thô (.xls / .xlsx) thành DataFrame chuẩn hóa."""
     df = pd.read_excel(path, header=0)
     # Định dạng thô thứ 2 (header không dấu): map sang các cột chuẩn của quy trình
     alt_map = {"ten_nhom": "ten_kh", "chi_tieu": "ma_kh", "ma_vt": "ma_hh", "ten_vt": "ten_hh",
@@ -93,7 +94,7 @@ def load_weekly_report(path):
         df = df[["ngay", "so_ct", "ma_kh", "ten_kh", "dia_chi", "ma_hh", "ten_hh", "dvt", "sl", "gia", "tien"]]
     else:
         if df.shape[1] < 11:
-            raise ValueError("File báo cáo tuần phải có >= 11 cột (Ngày CT, Số CT, Mã KH, Tên KH, Địa chỉ, "
+            raise ValueError(f"File '{os.path.basename(path)}' phải có >= 11 cột (Ngày CT, Số CT, Mã KH, Tên KH, Địa chỉ, "
                              "Mã HH, Tên HH, ĐVT, Số lượng, Giá, Số tiền)")
         df = df.iloc[:, :11]
         df.columns = ["ngay", "so_ct", "ma_kh", "ten_kh", "dia_chi", "ma_hh", "ten_hh", "dvt", "sl", "gia", "tien"]
@@ -102,6 +103,39 @@ def load_weekly_report(path):
     df["ma_hh"] = df["ma_hh"].apply(lambda v: str(int(v)) if isinstance(v, (int, float)) else str(v).strip())
     df["sl"] = pd.to_numeric(df["sl"], errors="coerce").fillna(0)
     df["ngay"] = pd.to_datetime(df["ngay"], errors="coerce")
+    return df
+
+
+def load_weekly_report(path_or_paths):
+    """Đọc 1 hoặc nhiều file báo cáo thô (.xls, .xlsx, .zip) -> gộp thành (DataFrame chi tiết, pivot {mã KH: {mã HH: tổng SL}})."""
+    paths = [path_or_paths] if isinstance(path_or_paths, str) else list(path_or_paths)
+    if not paths:
+        raise ValueError("Chưa có file báo cáo tuần nào được chọn.")
+
+    frames = []
+    for p in paths:
+        ext = os.path.splitext(p)[1].lower()
+        if ext == ".zip":
+            with tempfile.TemporaryDirectory() as tmpdir:
+                with zipfile.ZipFile(p, "r") as zf:
+                    members = [
+                        n for n in zf.namelist()
+                        if not n.endswith("/")
+                        and "__MACOSX" not in n
+                        and not os.path.basename(n).startswith("~$")
+                        and os.path.splitext(n)[1].lower() in (".xls", ".xlsx")
+                    ]
+                    if not members:
+                        raise ValueError(f"Không tìm thấy file .xls / .xlsx nào trong file zip: {p}")
+                    for member in sorted(members):
+                        extracted = zf.extract(member, tmpdir)
+                        frames.append(_read_single_weekly_df(extracted))
+        elif ext in (".xls", ".xlsx"):
+            frames.append(_read_single_weekly_df(p))
+        else:
+            raise ValueError(f"Định dạng file không được hỗ trợ: {ext} (chỉ nhận .xls, .xlsx, .zip)")
+
+    df = pd.concat(frames, ignore_index=True)
     pv = df.groupby(["ma_kh", "ma_hh"])["sl"].sum()
     pivot = defaultdict(dict)
     for (kh, hh), v in pv.items():
@@ -125,7 +159,7 @@ def load_master(path):
 NGOAI_DM = "Ngoài danh mục"
 
 
-def fix_vietnamese(df, master_path, master):
+def fix_vietnamese(df, master_path=None, master=None):
     """Sửa chữ Việt bị mất dấu ('?') trong báo cáo thô (xem viet_restore.py). Giữ tên gốc ở cột *_goc."""
     cols = ("ten_kh", "ten_hh", "dvt")
     df["ten_kh_goc"] = df["ten_kh"]
@@ -140,13 +174,21 @@ def fix_vietnamese(df, master_path, master):
         df[c] = df[c].map(lambda v: to_unicode(v, enc))
     if enc not in ("unicode", "vnsans"):
         return df      # đã chuyển mã đầy đủ dấu, không còn '?' cần khôi phục
-    harvest = [t for _, t in master.values()]
-    wb = openpyxl.load_workbook(master_path, read_only=True, data_only=True)
-    for name in ("Dữ liệu thô", "ChiTiet", "SOP_Banh", "SOP_Nuoc", "QuyDoi_DonVi", "Tổng hợp T5"):
-        if name in wb.sheetnames:
-            for row in wb[name].iter_rows(max_row=8, values_only=True):
-                harvest += [v for v in row if isinstance(v, str)]
-    wb.close()
+    harvest = []
+    if master:
+        for v in master.values():
+            if isinstance(v, dict):
+                if v.get("ten"):
+                    harvest.append(v["ten"])
+            elif isinstance(v, (tuple, list)) and len(v) >= 2 and v[1]:
+                harvest.append(v[1])
+    if master_path and os.path.isfile(master_path):
+        wb = openpyxl.load_workbook(master_path, read_only=True, data_only=True)
+        for name in ("Dữ liệu thô", "ChiTiet", "SOP_Banh", "SOP_Nuoc", "QuyDoi_DonVi", "Tổng hợp T5"):
+            if name in wb.sheetnames:
+                for row in wb[name].iter_rows(max_row=8, values_only=True):
+                    harvest += [v for v in row if isinstance(v, str)]
+        wb.close()
     rs = Restorer(harvest)
     is_vns = enc == "vnsans"
     for c in cols:
@@ -173,49 +215,111 @@ def _norm_code(val):
     return s.upper()
 
 
+def _parse_bool_active(val):
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        import unicodedata
+        s = "".join(
+            ch for ch in unicodedata.normalize("NFD", val.strip())
+            if unicodedata.category(ch) != "Mn"
+        ).replace("đ", "d").replace("Đ", "D").lower()
+        if s in ("true", "1", "co", "yes", "x", "dang hoat dong"):
+            return True
+        if s in ("false", "0", "khong", "no", "off", "ngung", "ngung hoat dong"):
+            return False
+    return None
+
+
+def _norm_group_id(val):
+    if val is None:
+        return ""
+    if isinstance(val, float) and val.is_integer():
+        return str(int(val))
+    return str(val).strip()
+
+
 def load_ds_nhuong_quyen(root_dir=ROOT):
-    """Đọc bảng tra (Quản lý, Tên NQ) từ sheet 'Ds_nhuong_quyen' của templates/BC_TONG_base.xlsx."""
-    ds_map = {}
+    """Đọc danh mục NQ (Quản lý, Mã NQ, Tên NQ, Còn hoạt động, Gom nhóm) từ sheet 'Ds_nhuong_quyen' của templates/BC_TONG_base.xlsx."""
+    ds_map = OrderedDict()
     tpl_path = os.path.join(root_dir, "templates", "BC_TONG_base.xlsx")
     if not os.path.isfile(tpl_path):
         return ds_map
-    try:
-        wb = openpyxl.load_workbook(tpl_path, read_only=True, data_only=True)
-        if "Ds_nhuong_quyen" in wb.sheetnames:
-            ws = wb["Ds_nhuong_quyen"]
-            for row in ws.iter_rows(min_row=2, max_col=3, values_only=True):
-                ql, ma, ten = (list(row) + [None, None, None])[:3]
-                ma_key = _norm_code(ma)
-                ql_str = str(ql).strip() if ql is not None else ""
-                ten_str = str(ten).strip() if ten is not None else ""
-                if ma_key and ql_str.lower() != NGOAI_DM.lower():
-                    ds_map[ma_key] = (ql_str, ten_str)
-        wb.close()
-    except Exception:
-        pass
+    wb = openpyxl.load_workbook(tpl_path, read_only=True, data_only=True)
+    if "Ds_nhuong_quyen" in wb.sheetnames:
+        ws = wb["Ds_nhuong_quyen"]
+        gn_col = 5
+        for c in range(1, (ws.max_column or 5) + 1):
+            h = ws.cell(1, c).value
+            if isinstance(h, str) and "gom" in h.lower():
+                gn_col = c
+                break
+        max_c = max(5, gn_col)
+        for row in ws.iter_rows(min_row=2, max_col=max_c, values_only=True):
+            vals = list(row) + [None] * max_c
+            ql, ma, ten, act_raw = vals[0], vals[1], vals[2], vals[3]
+            gn_raw = vals[gn_col - 1]
+            ma_key = _norm_code(ma)
+            if not ma_key:
+                continue
+            ql_str = str(ql).strip() if ql is not None else ""
+            ten_str = str(ten).strip() if ten is not None else ""
+            act_val = _parse_bool_active(act_raw)
+            ds_map[ma_key] = {
+                "ql": ql_str or NGOAI_DM,
+                "ma": ma_key,
+                "ten": ten_str,
+                "active": bool(act_val) if act_val is not None else False,
+                "group": _norm_group_id(gn_raw),
+            }
+    wb.close()
     return ds_map
 
 
-def extend_master(master, df, ds_map=None):
-    """Thêm các KH có trong báo cáo tuần nhưng chưa có trong danh mục; ưu tiên tra Quản lý từ Ds_nhuong_quyen."""
-    full = OrderedDict()
-    for ma, (ql, ten) in master.items():
-        if (not ql or ql == NGOAI_DM) and ds_map:
-            ds_info = ds_map.get(_norm_code(ma))
-            if ds_info and ds_info[0]:
-                ql = ds_info[0]
-                if not ten:
-                    ten = ds_info[1]
-        full[ma] = (ql, ten)
-    for ma in sorted(df["ma_kh"].unique()):
-        if ma not in full:
-            fallback_ten = best_name(df.loc[df["ma_kh"] == ma, "ten_kh"])
-            ds_info = (ds_map or {}).get(_norm_code(ma))
-            if ds_info and ds_info[0]:
-                full[ma] = (ds_info[0], ds_info[1] or fallback_ten)
-            else:
-                full[ma] = (NGOAI_DM, fallback_ten)
-    return full
+def _split_total_across_group(total, n):
+    if n <= 1 or total == 0:
+        return [total] + [0.0] * max(0, n - 1)
+    if abs(total - round(total)) < 1e-6:
+        t_int = int(round(total))
+        q, rem = divmod(t_int, n)
+        return [float(q + rem)] + [float(q)] * (n - 1)
+    q = round(total / n, 2)
+    first = round(total - q * (n - 1), 2)
+    return [first] + [q] * (n - 1)
+
+
+def apply_group_value_split(ds_map, pivot, rev_map=None):
+    """Gom tổng số lượng hàng (và doanh thu nếu có) theo 'Gom nhóm' rồi chia đều (dư dồn về mã đầu nhóm)."""
+    by_group = defaultdict(list)
+    for ma, info in ds_map.items():
+        gid = info.get("group", "")
+        if gid:
+            by_group[gid].append(ma)
+
+    for gid, members in by_group.items():
+        n = len(members)
+        if n <= 1:
+            continue
+        all_codes = sorted({c for m in members for c in pivot.get(m, {})})
+        for code in all_codes:
+            tot_qty = sum(pivot.get(m, {}).get(code, 0.0) for m in members)
+            qty_parts = _split_total_across_group(tot_qty, n)
+            for m, part in zip(members, qty_parts):
+                if part:
+                    pivot.setdefault(m, {})[code] = part
+                elif m in pivot and code in pivot[m]:
+                    del pivot[m][code]
+        if rev_map is not None:
+            tot_rev = sum(rev_map.get(m, 0.0) for m in members)
+            if tot_rev:
+                rev_parts = _split_total_across_group(tot_rev, n)
+                for m, part in zip(members, rev_parts):
+                    if part:
+                        rev_map[m] = part
+                    else:
+                        rev_map.pop(m, None)
 
 
 # --------------------------------------------------------------------------------------
@@ -332,10 +436,19 @@ def build_findings(res):
 
 def run_check(pivot, master):
     results = OrderedDict()
-    for ma, (ql, ten) in master.items():
+    for ma, info in master.items():
+        if isinstance(info, dict):
+            ql = info.get("ql", "")
+            ten = info.get("ten", "")
+            active = info.get("active", True)
+            group = info.get("group", "")
+        else:
+            ql, ten = info
+            active, group = True, ""
         row = pivot.get(ma, {})
         res = compute_nq(row)
         res["ql"], res["ten"], res["co_don"] = ql, ten, bool(row)
+        res["active"], res["group"] = active, group
         res["findings"] = build_findings(res) if row else []
         total_banh = sum(res["banh"].values())
         if not row:
@@ -408,23 +521,25 @@ def sheet_summary(wb, results, title_info):
     ws["A2"] = (f"Tổng {len(results)} NQ  |  Đủ hàng: {n_ok}  |  Thiếu hàng: {n_th}  |  "
                 f"Không có đơn / không nhập bánh: {n_other}")
     ws["A3"] = "% = thực nhập*100/định mức SOP - 100 (âm = thiếu, dương = dư). Ngưỡng cảnh báo xem sheet 'Tham số'."
-    hdr = ["STT", "Quản lý", "Mã NQ", "Nhượng quyền", "Tình trạng", "Số mục thiếu", "Nội dung cảnh báo",
-           "Hamburger", "Hotdog", "Pita", "Sandwich", "Tổng ly SOP"]
-    _header(ws, 5, hdr, [5, 10, 9, 46, 20, 9, 80, 11, 9, 9, 10, 11])
+    hdr = ["STT", "Quản lý", "Mã NQ", "Nhượng quyền", "Hoạt động?", "Gom nhóm", "Tình trạng",
+           "Số mục thiếu", "Nội dung cảnh báo", "Hamburger", "Hotdog", "Pita", "Sandwich", "Tổng ly SOP"]
+    _header(ws, 5, hdr, [5, 10, 9, 46, 15, 10, 20, 9, 80, 11, 9, 9, 10, 11])
     order = {"THIẾU HÀNG": 0, "KHÔNG CÓ ĐƠN NHẬP": 1, "KHÔNG NHẬP BÁNH": 2, "ĐỦ HÀNG": 3}
     rows = sorted(results.items(), key=lambda kv: (order[kv[1]["status"]], -len(kv[1]["findings"]), kv[0]))
     for i, (ma, r) in enumerate(rows, 1):
-        vals = [i, r["ql"], ma, r["ten"], r["status"], len(r["findings"]), findings_bullets(r),
+        act_str = "Đang hoạt động" if r.get("active", True) else "Ngưng / Off"
+        vals = [i, r["ql"], ma, r["ten"], act_str, r.get("group") or "", r["status"],
+                len(r["findings"]), findings_bullets(r),
                 round(r["banh"]["hamburger"]), round(r["banh"]["hotdog"]), round(r["banh"]["pita"]),
                 round(r["banh"]["sandwich"]), round(r["nuoc"]["ly_sop"])]
         for j, v in enumerate(vals, 1):
             c = ws.cell(5 + i, j, v)
             c.border = BORDER
             c.alignment = Alignment(wrap_text=True, vertical="top")
-            if j >= 8:
+            if j >= 10:
                 c.number_format = "#,##0"
         ws.row_dimensions[5 + i].height = max(15, 15 * len(r["findings"]))
-        ws.cell(5 + i, 5).fill = STATUS_FILL[r["status"]]
+        ws.cell(5 + i, 7).fill = STATUS_FILL[r["status"]]
     ws.freeze_panes = "E6"
     ws.auto_filter.ref = f"A5:{get_column_letter(len(hdr))}{5 + len(rows)}"
 
@@ -563,32 +678,6 @@ def sheet_nuoc(wb, results):
     ws.auto_filter.ref = f"A1:P{1 + i}"
 
 
-def sheet_unknown(wb, df, master, ds_map=None):
-    ws = wb.create_sheet("KH ngoài danh mục")
-    known_norm = {_norm_code(k) for k in master.keys()}
-    if ds_map:
-        known_norm |= {k for k, v in ds_map.items() if v and v[0]}
-    unk = df[~df["ma_kh"].map(_norm_code).isin(known_norm)]
-    ws["A1"] = ("Khách hàng có trong báo cáo tuần nhưng KHÔNG có trong danh mục NQ (CHECK_2026.xlsx và Ds_nhuong_quyen). "
-                "Đã chèn vào các báo cáo với Quản lý = 'Ngoài danh mục'. Nếu là NQ mới -> bổ sung vào danh mục.")
-    ws["A1"].font = Font(bold=True)
-    _header(ws, 3, ["Mã KH", "Tên khách hàng (đã khôi phục)", "Số dòng hàng", "Tổng tiền",
-                    "Tên gốc trong file .xls", "Ghi chú"], [12, 60, 14, 16, 60, 55])
-    g = unk.groupby("ma_kh").agg(n=("ma_hh", "count"), tien=("tien", "sum")).reset_index()
-    for i, r in g.iterrows():
-        goc = best_name(unk.loc[unk["ma_kh"] == r.ma_kh, "ten_kh_goc"])
-        ten = best_name(unk.loc[unk["ma_kh"] == r.ma_kh, "ten_kh"])
-        if "?" in ten:
-            note = "Vẫn còn ký tự '?' - bổ sung từ vào workflow/tu_dien_phuc_hoi.txt"
-        elif "?" in goc:
-            note = "Tên khôi phục tự động từ file mất dấu - cần kiểm tra lại"
-        else:
-            note = ""
-        for j, v in enumerate([r.ma_kh, ten, int(r.n), round(float(r.tien)) if pd.notna(r.tien) else 0, goc, note], 1):
-            ws.cell(4 + i, j, v)
-    return len(g)
-
-
 def _text(ws, row, col, v):
     """Ghi giá trị; chuỗi bắt đầu bằng '=' được lưu dạng text (như gõ ' trước dấu =) để không thành công thức."""
     c = ws.cell(row, col, v)
@@ -643,7 +732,7 @@ FALLBACK_KV = {
 
 
 def load_kv_map(root_dir=ROOT):
-    """Đọc bảng tra 'Khu vực / Tỉnh' từ templates/BC_TONG_base.xlsx (nếu có) + FALLBACK_KV."""
+    """Đọc bảng tra 'Khu vực / Tỉnh' từ sheet 'Ds_nhuong_quyen' của templates/BC_TONG_base.xlsx (nếu có) + FALLBACK_KV."""
     kv_map = {}
     tpl_path = os.path.join(root_dir, "templates", "BC_TONG_base.xlsx")
     if os.path.isfile(tpl_path):
@@ -663,30 +752,6 @@ def load_kv_map(root_dir=ROOT):
                         kv = row[kv_col - 1] if len(row) >= kv_col else None
                         if ma and isinstance(kv, str) and kv.strip():
                             kv_map[ma] = kv.strip()
-
-            if "ListNQ" in wb.sheetnames:
-                ws = wb["ListNQ"]
-                for row in ws.iter_rows(min_row=2, max_col=2, values_only=True):
-                    ma = _norm_code(row[0] if len(row) > 0 else None)
-                    kv = row[1] if len(row) > 1 else None
-                    if ma and isinstance(kv, str) and kv.strip():
-                        kv_map.setdefault(ma, kv.strip())
-
-            for sname, c_ma, c_kv in (("6. Duyên", 3, 7), ("8. Quỳnh", 2, 6)):
-                if sname not in wb.sheetnames:
-                    continue
-                ws = wb[sname]
-                in_rev = False
-                for r, row in enumerate(ws.iter_rows(min_row=2, max_col=max(c_ma, c_kv), values_only=True), start=2):
-                    v_ma = row[c_ma - 1] if len(row) >= c_ma else None
-                    if isinstance(v_ma, str) and v_ma.strip() == "Mã NQ" and r > 20:
-                        in_rev = True
-                        continue
-                    if in_rev and isinstance(v_ma, str) and "-" in v_ma:
-                        ma = _norm_code(v_ma)
-                        kv = row[c_kv - 1] if len(row) >= c_kv else None
-                        if ma and isinstance(kv, str) and kv.strip():
-                            kv_map.setdefault(ma, kv.strip())
             wb.close()
         except Exception:
             pass
@@ -695,7 +760,7 @@ def load_kv_map(root_dir=ROOT):
     return kv_map
 
 
-def sheet_du_lieu_tho(wb, df, pivot, results, kv_map=None):
+def sheet_du_lieu_tho(wb, df, pivot, results, kv_map=None, rev_override=None):
     """Tạo sheet 'DuLieuTho' giống 'DuLieuTho(tuan_nay)' trong BaoCaoThangNQ."""
     ws = wb.create_sheet("DuLieuTho")
     font_name = "Calibri"
@@ -729,7 +794,7 @@ def sheet_du_lieu_tho(wb, df, pivot, results, kv_map=None):
             cell.number_format = num_fmt
 
     tien_num = pd.to_numeric(df["tien"], errors="coerce").fillna(0.0)
-    rev = df.assign(_tien=tien_num).groupby("ma_kh")["_tien"].sum().to_dict()
+    rev = rev_override if rev_override is not None else df.assign(_tien=tien_num).groupby("ma_kh")["_tien"].sum().to_dict()
     item_names = {hh: best_name(grp["ten_hh"]) for hh, grp in df.groupby("ma_hh")}
 
     fixed_set = {"1001", "1004", "1003", "1002", "1214", "1200", "1203", "1201"}
@@ -817,7 +882,7 @@ def sheet_du_lieu_tho(wb, df, pivot, results, kv_map=None):
     ws.freeze_panes = "C2"
 
 
-def write_report(path, results, df, master, title_info, pivot=None, ds_map=None):
+def write_report(path, results, df, master, title_info, pivot=None, ds_map=None, rev_override=None):
     if pivot is None:
         pv = df.groupby(["ma_kh", "ma_hh"])["sl"].sum()
         pivot = defaultdict(dict)
@@ -828,12 +893,11 @@ def write_report(path, results, df, master, title_info, pivot=None, ds_map=None)
     sheet_matrix(wb, results)
     sheet_detail(wb, results)
     sheet_nuoc(wb, results)
-    n_unk = sheet_unknown(wb, df, master, ds_map=ds_map)
     sheet_params(wb)
-    sheet_du_lieu_tho(wb, df, pivot, results, load_kv_map(ROOT))
+    sheet_du_lieu_tho(wb, df, pivot, results, load_kv_map(ROOT), rev_override=rev_override)
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     wb.save(path)
-    return n_unk
+    return 0
 
 
 def write_per_nq(folder, results, title_info):
@@ -922,40 +986,51 @@ def _safe_save_path(path):
         return path
 
 
-def process_report(report_path, master_path=DEFAULT_MASTER, out_path=None, per_nq=False):
+def process_report(report_path, master_path=None, out_path=None, per_nq=False):
     """Chạy toàn bộ quy trình kiểm tra từ file báo cáo tuần và trả về đường dẫn file output."""
     df, pivot = load_weekly_report(report_path)
-    master_goc = load_master(master_path)
     ds_map = load_ds_nhuong_quyen(ROOT)
-    if ds_map:
-        allowed = set(ds_map.keys())
-        df = df[df["ma_kh"].map(_norm_code).isin(allowed)].copy()
-        for k in list(pivot.keys()):
-            if _norm_code(k) not in allowed:
-                del pivot[k]
-        master_goc = OrderedDict((k, v) for k, v in master_goc.items() if _norm_code(k) in allowed)
-    df = fix_vietnamese(df, master_path, master_goc)
-    master = extend_master(master_goc, df, ds_map=ds_map)
-    results = run_check(pivot, master)
+    if not ds_map:
+        raise FileNotFoundError("Không tìm thấy sheet 'Ds_nhuong_quyen' trong templates/BC_TONG_base.xlsx")
 
+    allowed = set(ds_map.keys())
+    df["ma_kh"] = df["ma_kh"].map(_norm_code)
+    df = df[df["ma_kh"].isin(allowed)].copy()
+    pivot_norm = defaultdict(dict)
+    for k, v in pivot.items():
+        nk = _norm_code(k)
+        if nk in allowed:
+            for hh, qty in v.items():
+                pivot_norm[nk][hh] = pivot_norm[nk].get(hh, 0.0) + qty
+    pivot = pivot_norm
+
+    df = fix_vietnamese(df, master_path=None, master=ds_map)
+    tien_num = pd.to_numeric(df["tien"], errors="coerce").fillna(0.0)
+    rev_map = df.assign(_tien=tien_num).groupby("ma_kh")["_tien"].sum().to_dict()
+    apply_group_value_split(ds_map, pivot, rev_map)
+
+    results = run_check(pivot, ds_map)
+
+    paths = [report_path] if isinstance(report_path, str) else list(report_path)
     d0, d1 = df["ngay"].min(), df["ngay"].max()
-    title = f"Tuần {d0:%d/%m} - {d1:%d/%m/%Y}" if pd.notna(d0) else os.path.splitext(os.path.basename(report_path))[0]
-    base = os.path.splitext(os.path.basename(report_path))[0]
+    first_base = os.path.splitext(os.path.basename(paths[0]))[0]
+    title = f"Tuần {d0:%d/%m} - {d1:%d/%m/%Y}" if pd.notna(d0) else first_base
+    if len(paths) == 1:
+        base = first_base
+    else:
+        base = f"{first_base}_gop_{len(paths)}file"
     out = out_path or os.path.join(DEFAULT_OUT_DIR, f"BaoCao_NhapHang_{base}.xlsx")
     out = _safe_save_path(out)
-    n_unk = write_report(out, results, df, master_goc, title, pivot=pivot, ds_map=ds_map)
+    n_unk = write_report(out, results, df, ds_map, title, pivot=pivot, ds_map=ds_map, rev_override=rev_map)
     if per_nq:
         write_per_nq(os.path.splitext(out)[0] + "_NQ", results, title)
 
     cnt = defaultdict(int)
     for r in results.values():
         cnt[r["status"]] += 1
-    n_from_ds = len(master) - len(master_goc) - n_unk
-    print(f"{title}: {len(df)} dòng hàng, {len(pivot)} khách hàng, {len(master_goc)} NQ trong CHECK_2026 (+{n_from_ds} từ Ds_nhuong_quyen, +{n_unk} ngoài danh mục)")
+    print(f"{title}: {len(df)} dòng hàng, {len(pivot)} khách hàng có đơn, {len(ds_map)} NQ trong Ds_nhuong_quyen")
     for k, v in cnt.items():
         print(f"  {k}: {v}")
-    if n_unk:
-        print(f"  Có {n_unk} KH ngoài danh mục, đã chèn vào các báo cáo (Quản lý = '{NGOAI_DM}')")
     print("Đã xuất:", out)
     return out
 
@@ -963,8 +1038,8 @@ def process_report(report_path, master_path=DEFAULT_MASTER, out_path=None, per_n
 # --------------------------------------------------------------------------------------
 def main():
     ap = argparse.ArgumentParser(description="Kiểm tra nhập hàng nhượng quyền theo tuần")
-    ap.add_argument("report", nargs="?", help="File báo cáo tuần (.xls/.xlsx)")
-    ap.add_argument("--master", default=DEFAULT_MASTER, help="File CHECK_2026.xlsx (danh mục NQ)")
+    ap.add_argument("report", nargs="*", help="1 hoặc nhiều file báo cáo tuần (.xls/.xlsx/.zip)")
+    ap.add_argument("--master", default=DEFAULT_MASTER, help="Tham số giữ tương thích (không còn dùng)")
     ap.add_argument("--out", default=None, help="File Excel kết quả")
     ap.add_argument("--per-nq", action="store_true", help="Xuất thêm 1 file Excel riêng cho từng NQ")
     ap.add_argument("--validate", action="store_true", help="Đối chiếu logic với CHECK_2026.xlsx")
@@ -973,9 +1048,10 @@ def main():
     if a.validate:
         sys.exit(0 if validate(a.master) else 1)
     if not a.report:
-        ap.error("Cần truyền file báo cáo tuần")
+        ap.error("Cần truyền ít nhất 1 file báo cáo tuần")
 
-    process_report(a.report, a.master, a.out, a.per_nq)
+    report_arg = a.report[0] if len(a.report) == 1 else a.report
+    process_report(report_arg, a.master, a.out, a.per_nq)
 
 
 if __name__ == "__main__":
