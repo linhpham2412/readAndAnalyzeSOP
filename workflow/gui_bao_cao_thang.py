@@ -278,8 +278,8 @@ class MonthlyReportApp:
                 messagebox.showwarning("File không hợp lệ", f"Không tìm thấy file:\n{p}")
                 return
             ext = os.path.splitext(p)[1].lower()
-            if ext not in (".xls", ".xlsx", ".zip"):
-                messagebox.showwarning("Sai định dạng", f"File không đúng định dạng (.xls, .xlsx, .zip):\n{os.path.basename(p)}")
+            if ext not in (".xls", ".xlsx", ".csv", ".zip"):
+                messagebox.showwarning("Sai định dạng", f"File không đúng định dạng (.xls, .xlsx, .csv, .zip):\n{os.path.basename(p)}")
                 return
             if p not in valid_paths:
                 valid_paths.append(p)
@@ -331,7 +331,7 @@ class MonthlyReportApp:
             parent=self.root,
             title="Chọn file báo cáo tuần",
             initialdir=ROOT_DIR,
-            filetypes=[("Excel & ZIP files", "*.xls *.xlsx *.zip"), ("All files", "*.*")],
+            filetypes=[("Excel, CSV & ZIP files", "*.xls *.xlsx *.csv *.zip"), ("All files", "*.*")],
         )
         if path:
             self.set_files([path])
@@ -341,7 +341,7 @@ class MonthlyReportApp:
             parent=self.root,
             title="Chọn nhiều file báo cáo (gộp toàn bộ các tab)",
             initialdir=ROOT_DIR,
-            filetypes=[("Excel & ZIP files", "*.xls *.xlsx *.zip"), ("All files", "*.*")],
+            filetypes=[("Excel, CSV & ZIP files", "*.xls *.xlsx *.csv *.zip"), ("All files", "*.*")],
         )
         if paths:
             self.set_files(list(paths))

@@ -31,16 +31,26 @@ sys.path.insert(0, os.path.join(ROOT_DIR, "workflow"))
 import kiem_tra_nhap_hang as core  # noqa: E402
 
 
-def parse_dropped_file(raw_data: str) -> str:
-    """Trích xuất đường dẫn đầu tiên từ chuỗi sự kiện kéo thả của TkDND."""
+def parse_dropped_files(raw_data: str, root: tk.Tk = None) -> list:
+    """Trích xuất danh sách đường dẫn từ chuỗi sự kiện kéo thả của TkDND."""
     raw = (raw_data or "").strip()
     if not raw:
-        return ""
-    if raw.startswith("{"):
-        m = re.match(r"^\{([^}]+)\}", raw)
-        if m:
-            return m.group(1)
-    return raw.split()[0]
+        return []
+    if root is not None:
+        try:
+            items = list(root.tk.splitlist(raw))
+            if items:
+                return [s.strip().strip('"') for s in items if s and s.strip()]
+        except Exception:
+            pass
+    tokens = re.findall(r"\{([^}]+)\}|(\S+)", raw)
+    return [a or b for a, b in tokens if (a or b)]
+
+
+def parse_dropped_file(raw_data: str) -> str:
+    """Trích xuất đường dẫn đầu tiên từ chuỗi sự kiện kéo thả của TkDND."""
+    files = parse_dropped_files(raw_data)
+    return files[0] if files else ""
 
 
 class App:
@@ -51,9 +61,10 @@ class App:
         self.root.resizable(False, False)
         self.root.configure(bg="#F5F7FA")
 
+        self.selected_files = []
         self.selected_file = tk.StringVar(value="")
         self.per_nq_var = tk.BooleanVar(value=False)
-        self.status_var = tk.StringVar(value="Sẵn sàng. Hãy kéo thả hoặc chọn file báo cáo tuần (.xls / .xlsx).")
+        self.status_var = tk.StringVar(value="Sẵn sàng. Hãy kéo thả hoặc chọn 1 hay nhiều file báo cáo (.xls / .xlsx / .zip).")
 
         self._build_ui()
         self._center_window()
@@ -100,7 +111,7 @@ class App:
 
         self.drop_title = tk.Label(
             self.drop_frame,
-            text="📥  Kéo và thả file báo cáo tuần (.xls / .xlsx) vào đây\nhoặc bấm vào khung này để chọn file",
+            text="📥  Kéo và thả 1 hoặc nhiều file báo cáo (.xls / .xlsx / .zip) vào đây\nhoặc bấm vào khung này để chọn file (sẽ gộp tất cả để kiểm tra)",
             bg="#FFFFFF",
             fg="#1F4E78",
             font=("Segoe UI", 10, "bold"),
@@ -188,66 +199,82 @@ class App:
             anchor="w",
         ).pack(fill="x")
 
-    def set_file(self, path: str):
-        path = os.path.abspath(path.strip().strip('"'))
-        if not os.path.isfile(path):
-            messagebox.showwarning("File không hợp lệ", f"Không tìm thấy file:\n{path}")
+    def set_files(self, paths: list):
+        valid_paths = []
+        for raw_p in paths:
+            p = os.path.abspath(str(raw_p).strip().strip('"'))
+            if not os.path.isfile(p):
+                messagebox.showwarning("File không hợp lệ", f"Không tìm thấy file:\n{p}")
+                return
+            ext = os.path.splitext(p)[1].lower()
+            if ext not in (".xls", ".xlsx", ".zip"):
+                messagebox.showwarning("Sai định dạng", f"File không đúng định dạng (.xls, .xlsx, .zip):\n{os.path.basename(p)}")
+                return
+            if p not in valid_paths:
+                valid_paths.append(p)
+        if not valid_paths:
             return
-        ext = os.path.splitext(path)[1].lower()
-        if ext not in (".xls", ".xlsx"):
-            messagebox.showwarning("Sai định dạng", "Vui lòng chọn file Excel (.xls hoặc .xlsx).")
-            return
-        self.selected_file.set(path)
-        self.drop_title.configure(
-            text=f"📄  Đã chọn: {os.path.basename(path)}\n(Kéo thả file khác hoặc bấm để đổi file)",
-            fg="#0F5132",
-        )
+        self.selected_files = valid_paths
+        if len(valid_paths) == 1:
+            path = valid_paths[0]
+            self.selected_file.set(path)
+            self.drop_title.configure(
+                text=f"📄  Đã chọn: {os.path.basename(path)}\n(Kéo thả thêm hoặc bấm để chọn lại)",
+                fg="#0F5132",
+            )
+            self.status_var.set(f'Sẵn sàng chạy: .\\workflow\\kiem_tra_nhap_hang.py "{os.path.basename(path)}"')
+        else:
+            names = ", ".join(os.path.basename(p) for p in valid_paths)
+            self.selected_file.set(f"[{len(valid_paths)} file] {names}")
+            self.drop_title.configure(
+                text=f"📚  Đã chọn {len(valid_paths)} file dữ liệu (sẽ gộp tất cả để kiểm tra)\n(Kéo thả hoặc bấm để chọn lại)",
+                fg="#0F5132",
+            )
+            self.status_var.set(f"Sẵn sàng gộp {len(valid_paths)} file để kiểm tra nhập hàng.")
         self.drop_frame.configure(highlightbackground="#198754")
         self.run_btn.configure(state="normal", bg="#198754", activebackground="#146C43")
-        self.status_var.set(f'Sẵn sàng chạy: .\\workflow\\kiem_tra_nhap_hang.py "{os.path.basename(path)}"')
+
+    def set_file(self, path: str):
+        self.set_files([path])
 
     def on_drop(self, event):
         self.drop_frame.configure(bg="#FFFFFF")
         self.drop_title.configure(bg="#FFFFFF")
-        path = parse_dropped_file(event.data)
-        if path:
-            self.set_file(path)
+        paths = parse_dropped_files(event.data, root=self.root)
+        if paths:
+            self.set_files(paths)
 
     def browse_file(self):
-        path = filedialog.askopenfilename(
+        paths = filedialog.askopenfilenames(
             parent=self.root,
-            title="Chọn file báo cáo tuần",
+            title="Chọn 1 hoặc nhiều file báo cáo tuần",
             initialdir=ROOT_DIR,
-            filetypes=[("Excel files", "*.xls *.xlsx"), ("All files", "*.*")],
+            filetypes=[("Excel & ZIP files", "*.xls *.xlsx *.zip"), ("All files", "*.*")],
         )
-        if path:
-            self.set_file(path)
+        if paths:
+            self.set_files(list(paths))
 
     def start_processing(self):
-        report_path = self.selected_file.get()
-        if not report_path or not os.path.isfile(report_path):
-            messagebox.showwarning("Chưa chọn file", "Vui lòng chọn file dữ liệu tuần trước khi xử lý.")
+        report_paths = list(self.selected_files)
+        if not report_paths or any(not os.path.isfile(p) for p in report_paths):
+            messagebox.showwarning("Chưa chọn file", "Vui lòng chọn ít nhất 1 file dữ liệu tuần trước khi xử lý.")
             return
 
         self.run_btn.configure(state="disabled", text="⏳  ĐANG XỬ LÝ DỮ LIỆU...")
         self.browse_btn.configure(state="disabled")
-        self.status_var.set(f'Đang thực thi .\\workflow\\kiem_tra_nhap_hang.py "{os.path.basename(report_path)}" ...')
+        self.status_var.set(f"Đang gộp và kiểm tra {len(report_paths)} file dữ liệu...")
 
-        threading.Thread(target=self._worker, args=(report_path, self.per_nq_var.get()), daemon=True).start()
+        threading.Thread(target=self._worker, args=(report_paths, self.per_nq_var.get()), daemon=True).start()
 
-    def _worker(self, report_path: str, per_nq: bool):
+    def _worker(self, report_paths: list, per_nq: bool):
         try:
             script_path = os.path.join(ROOT_DIR, "workflow", "kiem_tra_nhap_hang.py")
-            master_path = os.path.join(ROOT_DIR, "CHECK_2026.xlsx")
-            if not os.path.exists(master_path):
-                master_path = core.DEFAULT_MASTER
 
             out_file = None
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            # Gọi lệnh .\workflow\kiem_tra_nhap_hang.py "<tên của file đã chọn>"
             if os.path.isfile(script_path):
                 py_exe = "python" if getattr(sys, "frozen", False) else sys.executable
-                cmd = [py_exe, os.path.join(".", "workflow", "kiem_tra_nhap_hang.py"), report_path]
+                cmd = [py_exe, os.path.join(".", "workflow", "kiem_tra_nhap_hang.py"), *report_paths]
                 if per_nq:
                     cmd.append("--per-nq")
                 try:
@@ -272,7 +299,8 @@ class App:
 
             # Nếu chạy trên máy không cài Python (hoặc chưa lấy được đường dẫn), chạy trực tiếp bằng bộ xử lý đã đóng gói trong .exe
             if not out_file or not os.path.isfile(out_file):
-                out_file = core.process_report(report_path, master_path=master_path, per_nq=per_nq)
+                arg = report_paths[0] if len(report_paths) == 1 else report_paths
+                out_file = core.process_report(arg, per_nq=per_nq)
 
             self.root.after(0, lambda: self._on_success(out_file))
         except Exception as exc:
