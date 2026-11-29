@@ -927,12 +927,79 @@ def _read_legacy_store_info(wb_val: openpyxl.Workbook) -> Tuple[dict, dict, dict
                         if isinstance(kv, str) and kv.strip() and ma not in kv_map:
                             kv_map[ma] = kv.strip()
 
+    # 3) Fallback từ DuLieuTho(tuan_nay) nếu file gốc xuất từ tool chưa mở/lưu bằng Excel (công thức chưa cache)
+    if "DuLieuTho(tuan_nay)" in wb_val.sheetnames:
+        ws_raw = wb_val["DuLieuTho(tuan_nay)"]
+        for r in range(2, ws_raw.max_row + 1):
+            ma = norm_code(ws_raw.cell(r, 1).value)
+            if not ma or ma.startswith("TỔNG"):
+                continue
+            hb = _to_float(ws_raw.cell(r, 7).value)
+            hd = _to_float(ws_raw.cell(r, 8).value)
+            pt = _to_float(ws_raw.cell(r, 9).value)
+            sw_mieng = _to_float(ws_raw.cell(r, 10).value)
+            sw_cell = ws_raw.cell(r, 11).value
+            sw = _to_float(sw_cell) if sw_cell is not None else float((int(round(sw_mieng)) + 1) // 2)
+            raw_tot = float(round(hb + hd + pt + sw))
+            if ma not in week_store_data:
+                week_store_data[ma] = {
+                    "days": days_map.get(ma, 0),
+                    "avg": 0.0,
+                    "hamburger": hb,
+                    "hotdog": hd,
+                    "pita": pt,
+                    "sandwich": sw,
+                    "total": raw_tot,
+                    "bo_th": _to_float(ws_raw.cell(r, 12).value),
+                    "mieng_ga": _to_float(ws_raw.cell(r, 13).value),
+                    "mieng_tom": _to_float(ws_raw.cell(r, 14).value),
+                    "mieng_thit": _to_float(ws_raw.cell(r, 15).value),
+                    "revenue": _to_float(ws_raw.cell(r, 6).value) or float(round(_to_float(ws_raw.cell(r, 5).value) * 1.04)),
+                    "debt": 0.0,
+                }
+            elif week_store_data[ma].get("total", 0.0) == 0.0 and raw_tot > 0.0:
+                week_store_data[ma]["total"] = raw_tot
+
     for ma, kv in FALLBACK_KV.items():
         kv_map.setdefault(ma, kv)
     for ma, nm in FALLBACK_NAMES.items():
         names_map.setdefault(ma, nm)
 
     return names_map, kv_map, days_map, week_store_data
+
+
+def _is_prev_week_full_report(wb_val: openpyxl.Workbook, base_path: str, days_map: dict) -> bool:
+    """Kiểm tra file gốc (tuần trước) có phải là báo cáo đủ tuần (7 ngày) hay không."""
+    for sname in ("6. Duyên", "8. Quỳnh", "10.CƯỜNG", "12.THẾ", "14.TUYẾT"):
+        if sname not in wb_val.sheetnames:
+            continue
+        sub = wb_val[sname].cell(2, 1).value
+        if isinstance(sub, str) and sub.strip():
+            part = sub.split("|")[0].strip()
+            if part.startswith("Ngày "):
+                return False
+            m = re.search(r"Tuần\s+\d+\s+(\d{1,2})\s*[-–]\s*(\d{1,2})/(\d{1,2})/(\d{4})", part)
+            if m:
+                d1, d2, mm, yy = (int(x) for x in m.groups())
+                try:
+                    return (dt.date(yy, mm, d2) - dt.date(yy, mm, d1)).days + 1 == 7
+                except ValueError:
+                    pass
+            m2 = re.search(r"(\d{1,2})/(\d{1,2})\s*[-–]\s*(\d{1,2})/(\d{1,2})/(\d{4})", part)
+            if m2:
+                d1, m1, d2, m2_, yy = (int(x) for x in m2.groups())
+                try:
+                    return (dt.date(yy, m2_, d2) - dt.date(yy, m1, d1)).days + 1 == 7
+                except ValueError:
+                    pass
+
+    parsed_base = parse_date_range_from_filename(base_path) if base_path else None
+    if parsed_base is not None:
+        return parsed_base.get("days_count", 0) == 7
+
+    if days_map:
+        return max(days_map.values()) >= 7
+    return False
 
 
 def _resolve_formula_value(wb_val: openpyxl.Workbook, ws_val, ws_form, r: int, c: int):
@@ -1168,6 +1235,7 @@ def load_base_workbook_state(base_path: str, year: int, month: int, weekly_info:
     slots = get_month_week_slots(year, month)
 
     legacy_names, legacy_kv, legacy_days, legacy_week_data = _read_legacy_store_info(wb_val)
+    prev_week_is_full = _is_prev_week_full_report(wb_val, base_path, legacy_days)
     dash_state, detected_ym = _read_supporter_dashboard_state(wb_val, slots, year, month, wb_form=wb_form)
 
     # Chỉ đọc danh mục NQ từ sheet Ds_nhuong_quyen trong templates/BC_TONG_base.xlsx
@@ -1227,6 +1295,8 @@ def load_base_workbook_state(base_path: str, year: int, month: int, weekly_info:
         "dash_state": dash_state,
         "detected_ym": detected_ym,
         "legacy_days": legacy_days,
+        "legacy_week_data": legacy_week_data,
+        "prev_week_is_full": prev_week_is_full,
     }
 
 
@@ -1577,6 +1647,8 @@ def write_supporter_detail_sheet(
     month: int,
     legacy_days: dict,
     raw_last_data_row: int,
+    legacy_week_data: Optional[dict] = None,
+    can_compare_weeks: bool = True,
 ) -> dict:
     """Tạo sheet chi tiết tuần của từng quản lý với công thức động nối thẳng DuLieuTho(tuan_nay)."""
     ws = wb.create_sheet(sup["detail"])
@@ -1697,22 +1769,7 @@ def write_supporter_detail_sheet(
     _style_cell(ws.cell(3, 21, "GIÁ TRỊ"), font=FONT_HDR, fill=FILL_SUBHDR,
                 align=Alignment(horizontal="center", vertical="center"))
 
-    # Tính NQ BQ thấp nhất (>0) trực tiếp bằng Python để không lỗi công thức mảng trên Excel cũ
-    min_bq_val = None
-    min_bq_name = ""
-    for st in sup_stores:
-        ma = st["ma"]
-        if ma not in piv:
-            continue
-        p = piv[ma]
-        tot_b = p.get("1001", 0) + p.get("1004", 0) + p.get("1003", 0) + p.get("1002", 0) / 2.0
-        ngay = weekly_info["days"].get(ma) or slot["days_count"]
-        if ngay > 0 and tot_b > 0:
-            bq = tot_b / ngay
-            if min_bq_val is None or bq < min_bq_val:
-                min_bq_val = bq
-                min_bq_name = st.get("ten") or ma
-    min_bq_display = f"{min_bq_name} ({round(min_bq_val)} phần)" if min_bq_val is not None else ""
+    min_gt0_expr = f'SMALL(G{start_row}:G{end_row},COUNTIF(G{start_row}:G{end_row},"<=0")+1)'
 
     kpis = [
         ("Tổng số cửa hàng", f'=COUNTIF(B{start_row}:B{end_row},"<>")', FMT_INT),
@@ -1720,7 +1777,7 @@ def write_supporter_detail_sheet(
         ("Số lượng NQ đang off", f'=COUNTIF(E{start_row}:E{end_row},"Ngưng / Off")', FMT_INT),
         ("Số NQ có đơn tuần này", f'=COUNTIF(L{start_row}:L{end_row},">0")', FMT_INT),
         ("NQ BQ cao nhất", f'=IFERROR(INDEX(C{start_row}:C{end_row},MATCH(MAX(G{start_row}:G{end_row}),G{start_row}:G{end_row},0))&" ("&ROUND(MAX(G{start_row}:G{end_row}),0)&" phần)","")', None),
-        ("NQ BQ thấp nhất (>0)", min_bq_display, None),
+        ("NQ BQ thấp nhất (>0)", f'=IFERROR(INDEX(C{start_row}:C{end_row},MATCH({min_gt0_expr},G{start_row}:G{end_row},0))&" ("&ROUND({min_gt0_expr},0)&" phần)","")', None),
         ("BQ trung bình (>0)", f"=G4", FMT_DEC),
     ]
     for idx, (lbl, formula, fmt) in enumerate(kpis, start=4):
@@ -1817,11 +1874,19 @@ def write_supporter_detail_sheet(
                     align=Alignment(horizontal="center", vertical="center", wrap_text=True))
         ws.column_dimensions[get_column_letter(col_i)].width = cw
 
-    _style_cell(ws.cell(4, 26, f"=ROUND(SUM(Z{start_row}:Z{end_row}),0)"), font=FONT_BOLD, fill=FILL_ICE, border=BORDER_TOTAL, num_fmt=FMT_INT)
-    _style_cell(ws.cell(4, 27, f"=ROUND(SUM(AA{start_row}:AA{end_row}),0)"), font=FONT_BOLD, fill=FILL_ICE, border=BORDER_TOTAL, num_fmt=FMT_INT)
-    _style_cell(ws.cell(4, 28, "=ROUND(AA4-Z4,0)"), font=FONT_BOLD, fill=FILL_ICE, border=BORDER_TOTAL, num_fmt="+#,##0;-#,##0;0")
-    _style_cell(ws.cell(4, 29, '=IF(AB4>0,"Tăng (+"&TEXT(AB4,"#,##0")&")",IF(AB4<0,"Giảm ("&TEXT(AB4,"#,##0")&")","Không đổi"))'),
-                font=FONT_BOLD, fill=FILL_ICE, border=BORDER_TOTAL, align=Alignment(horizontal="center", vertical="center"))
+    if can_compare_weeks:
+        _style_cell(ws.cell(4, 26, f"=ROUND(SUM(Z{start_row}:Z{end_row}),0)"), font=FONT_BOLD, fill=FILL_ICE, border=BORDER_TOTAL, num_fmt=FMT_INT)
+        _style_cell(ws.cell(4, 27, f"=ROUND(SUM(AA{start_row}:AA{end_row}),0)"), font=FONT_BOLD, fill=FILL_ICE, border=BORDER_TOTAL, num_fmt=FMT_INT)
+        _style_cell(ws.cell(4, 28, "=ROUND(AA4-Z4,0)"), font=FONT_BOLD, fill=FILL_ICE, border=BORDER_TOTAL, num_fmt="+#,##0;-#,##0;0")
+        _style_cell(ws.cell(4, 29, '=IF(AB4>0,"Tăng (+"&TEXT(AB4,"#,##0")&")",IF(AB4<0,"Giảm ("&TEXT(AB4,"#,##0")&")","Không đổi"))'),
+                    font=FONT_BOLD, fill=FILL_ICE, border=BORDER_TOTAL, align=Alignment(horizontal="center", vertical="center"))
+    else:
+        for col_i in (26, 27, 28):
+            _style_cell(ws.cell(4, col_i, ""), font=FONT_BOLD, fill=FILL_ICE, border=BORDER_TOTAL,
+                        align=Alignment(horizontal="center", vertical="center"))
+        _style_cell(ws.cell(4, 29, "Không so sánh (cần đủ 7 ngày)"),
+                    font=FONT_MUTED, fill=FILL_ICE, border=BORDER_TOTAL,
+                    align=Alignment(horizontal="center", vertical="center", wrap_text=True))
 
     last_active_row = start_row
     for idx, st in enumerate(sup_stores):
@@ -1829,55 +1894,63 @@ def write_supporter_detail_sheet(
         if st["ma"] in piv:
             last_active_row = r
         r_fill = _get_group_fill(st.get("group", ""), group_color_map) or (FILL_ZEBRA if r % 2 == 0 else FILL_WHITE)
-        _style_cell(ws.cell(r, 26, "=0"), fill=r_fill, num_fmt=FMT_INT)
-        _style_cell(ws.cell(r, 27, f"=L{r}"), font=FONT_BOLD, fill=r_fill, num_fmt=FMT_INT)
-        _style_cell(ws.cell(r, 28, f"=ROUND(AA{r}-Z{r},0)"), font=FONT_BOLD, fill=r_fill, num_fmt="+#,##0;-#,##0;0")
-        _style_cell(
-            ws.cell(r, 29, f'=IF(AB{r}>0,"Tăng (+"&TEXT(AB{r},"#,##0")&")",IF(AB{r}<0,"Giảm ("&TEXT(AB{r},"#,##0")&")","Không đổi"))'),
-            fill=r_fill, align=Alignment(horizontal="center", vertical="center"),
-        )
-        # Cột phụ ẩn AD/AE tách riêng Tăng (>=0) và Giảm (<=0) để Excel tô xanh/đỏ chắc chắn 100%
-        ws.cell(r, 30, f"=IF(AB{r}>0,AB{r},0)")
-        ws.cell(r, 31, f"=IF(AB{r}<0,AB{r},0)")
+        if can_compare_weeks:
+            prev_total_banh = round(_to_float((legacy_week_data or {}).get(st["ma"], {}).get("total", 0.0)))
+            _style_cell(ws.cell(r, 26, prev_total_banh), fill=r_fill, num_fmt=FMT_INT)
+            _style_cell(ws.cell(r, 27, f"=L{r}"), font=FONT_BOLD, fill=r_fill, num_fmt=FMT_INT)
+            _style_cell(ws.cell(r, 28, f"=ROUND(AA{r}-Z{r},0)"), font=FONT_BOLD, fill=r_fill, num_fmt="+#,##0;-#,##0;0")
+            _style_cell(
+                ws.cell(r, 29, f'=IF(AB{r}>0,"Tăng (+"&TEXT(AB{r},"#,##0")&")",IF(AB{r}<0,"Giảm ("&TEXT(AB{r},"#,##0")&")","Không đổi"))'),
+                fill=r_fill, align=Alignment(horizontal="center", vertical="center"),
+            )
+            # Cột phụ ẩn AD/AE tách riêng Tăng (>=0) và Giảm (<=0) để Excel tô xanh/đỏ chắc chắn 100%
+            ws.cell(r, 30, f"=IF(AB{r}>0,AB{r},0)")
+            ws.cell(r, 31, f"=IF(AB{r}<0,AB{r},0)")
+        else:
+            for col_i in (26, 27, 28, 29):
+                _style_cell(ws.cell(r, col_i, ""), fill=r_fill, align=Alignment(horizontal="center", vertical="center"))
+            ws.cell(r, 30, 0)
+            ws.cell(r, 31, 0)
     ws.column_dimensions["AD"].hidden = True
     ws.column_dimensions["AE"].hidden = True
 
-    # Chart 3: Biểu đồ chênh lệch Tổng bánh (Tăng xanh lá / Giảm đỏ) giữa Tuần này và Tuần trước
-    chart_end_row = min(end_row, max(start_row + 11, last_active_row))
-    chart_n = chart_end_row - start_row + 1
-    ch3 = BarChart()
-    cats3 = Reference(ws, min_col=3, min_row=start_row, max_row=chart_end_row)
-    s_inc = Series(Reference(ws, min_col=30, min_row=start_row, max_row=chart_end_row), title="Tăng (+)")
-    s_dec = Series(Reference(ws, min_col=31, min_row=start_row, max_row=chart_end_row), title="Giảm (-)")
-    ch3.series.extend([s_inc, s_dec])
-    ch3.set_categories(cats3)
-    _style_bar_chart(
-        ch3,
-        f"Chênh lệch Tổng bánh: Tuần này vs Tuần trước ({sup['key']})",
-        y_title="Số phần bánh (+/-)",
-        stacked=False,
-        horizontal=True,
-        show_labels=True,
-        height=max(13.0, chart_n * 0.62),
-        width=18.5,
-        y_num_fmt='+#,##0;-#,##0;0',
-        label_num_fmt='+#,##0;-#,##0;""',
-        show_legend=True,
-    )
-    # Đặt lại màu & overlap sau _style_bar_chart: Tăng = xanh lá (#16A34A), Giảm = đỏ (#DC2626)
-    s_inc.graphicalProperties.solidFill = "16A34A"
-    s_inc.graphicalProperties.line.solidFill = "16A34A"
-    s_dec.graphicalProperties.solidFill = "DC2626"
-    s_dec.graphicalProperties.line.solidFill = "DC2626"
-    s_dec.invertIfNegative = False
-    ch3.overlap = 100
-    ch3.visible_cells_only = False
-    ch3.gapWidth = 45
-    ch3.y_axis.scaling.min = None
-    ch3.x_axis.crosses = "autoZero"
-    ch3.y_axis.crosses = "max"
-    ch3.x_axis.tickLblPos = "low"
-    ws.add_chart(ch3, "T41")
+    if can_compare_weeks:
+        # Chart 3: Biểu đồ chênh lệch Tổng bánh (Tăng xanh lá / Giảm đỏ) giữa Tuần này và Tuần trước
+        chart_end_row = min(end_row, max(start_row + 11, last_active_row))
+        chart_n = chart_end_row - start_row + 1
+        ch3 = BarChart()
+        cats3 = Reference(ws, min_col=3, min_row=start_row, max_row=chart_end_row)
+        s_inc = Series(Reference(ws, min_col=30, min_row=start_row, max_row=chart_end_row), title="Tăng (+)")
+        s_dec = Series(Reference(ws, min_col=31, min_row=start_row, max_row=chart_end_row), title="Giảm (-)")
+        ch3.series.extend([s_inc, s_dec])
+        ch3.set_categories(cats3)
+        _style_bar_chart(
+            ch3,
+            f"Chênh lệch Tổng bánh: Tuần này vs Tuần trước ({sup['key']})",
+            y_title="Số phần bánh (+/-)",
+            stacked=False,
+            horizontal=True,
+            show_labels=True,
+            height=max(13.0, chart_n * 0.62),
+            width=18.5,
+            y_num_fmt='+#,##0;-#,##0;0',
+            label_num_fmt='+#,##0;-#,##0;""',
+            show_legend=True,
+        )
+        # Đặt lại màu & overlap sau _style_bar_chart: Tăng = xanh lá (#16A34A), Giảm = đỏ (#DC2626)
+        s_inc.graphicalProperties.solidFill = "16A34A"
+        s_inc.graphicalProperties.line.solidFill = "16A34A"
+        s_dec.graphicalProperties.solidFill = "DC2626"
+        s_dec.graphicalProperties.line.solidFill = "DC2626"
+        s_dec.invertIfNegative = False
+        ch3.overlap = 100
+        ch3.visible_cells_only = False
+        ch3.gapWidth = 45
+        ch3.y_axis.scaling.min = None
+        ch3.x_axis.crosses = "autoZero"
+        ch3.y_axis.crosses = "max"
+        ch3.x_axis.tickLblPos = "low"
+        ws.add_chart(ch3, "T41")
 
     ws.freeze_panes = "D5"
     return {"start_row": start_row, "end_row": end_row, "total_row": 4}
@@ -2521,6 +2594,11 @@ def generate_monthly_report(
     # Quy tắc reset đầu tháng: nếu tuần 1 của tháng HOẶC khác tháng/năm với báo cáo gốc -> xóa sạch dữ liệu tuần cũ
     reset_month = (slot_idx == 1) or (detected_ym is not None and detected_ym != (year, month))
 
+    # Chỉ so sánh Tuần này vs Tuần trước khi CẢ HAI tuần đều là báo cáo đủ tuần (slot đủ 7 ngày Thứ 2 -> Chủ nhật)
+    slot_days = (slot["end_date"] - slot["start_date"]).days + 1
+    this_week_is_full = (slot_days == 7)
+    can_compare_weeks = bool(base_state.get("prev_week_is_full") and this_week_is_full)
+
     prev_month_rev_by_sup = defaultdict(float)
 
     # Xây dựng workbook mới sạch 14 sheet (không có Ds_nhuong_quyen và LichSuBaoCao(tong_hop))
@@ -2543,6 +2621,8 @@ def generate_monthly_report(
             month=month,
             legacy_days=base_state["legacy_days"],
             raw_last_data_row=raw_last_data_row,
+            legacy_week_data=base_state["legacy_week_data"],
+            can_compare_weeks=can_compare_weeks,
         )
 
     # 3. Ghi 5 Dashboard quản lý
