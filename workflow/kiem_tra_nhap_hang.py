@@ -652,6 +652,32 @@ def sheet_detail(wb, results):
     ws.auto_filter.ref = f"A1:{get_column_letter(len(DETAIL_HDR))}{1 + len(rows)}"
 
 
+def sheet_banh(wb, results):
+    ws = wb.create_sheet("SOP bánh")
+    hdr = (
+        ["Quản lý", "Mã NQ", "Nhượng quyền", "Hamburger", "Hotdog", "Pita", "Sandwich"]
+        + [f"{name} ({unit})" for _, _, name, unit, _ in BANH_ITEMS]
+    )
+    _header(ws, 1, hdr, [10, 9, 44] + [12] * 4 + [14] * len(BANH_ITEMS))
+    i = 0
+    for ma, r in results.items():
+        if not r["co_don"]:
+            continue
+        b, s = r["banh"], r["sop"]
+        vals = (
+            [r["ql"], ma, r["ten"], round(b["hamburger"]), round(b["hotdog"]), round(b["pita"]), round(b["sandwich"])]
+            + [round(s[k], 2) if k == "dau" else round(s[k]) for k, *_ in BANH_ITEMS]
+        )
+        for j, v in enumerate(vals, 1):
+            c = ws.cell(2 + i, j, v)
+            c.border = BORDER
+            if j >= 4:
+                c.number_format = "#,##0.##" if isinstance(v, float) else "#,##0"
+        i += 1
+    ws.freeze_panes = "D2"
+    ws.auto_filter.ref = f"A1:{get_column_letter(len(hdr))}{1 + i}"
+
+
 def sheet_nuoc(wb, results):
     ws = wb.create_sheet("SOP nước")
     hdr = ["Quản lý", "Mã NQ", "Nhượng quyền", "Ly theo SOP (từ bánh)", "Ly Trà sữa (từ sữa bột)", "Ly Cacao",
@@ -892,6 +918,7 @@ def write_report(path, results, df, master, title_info, pivot=None, ds_map=None,
     sheet_summary(wb, results, title_info)
     sheet_matrix(wb, results)
     sheet_detail(wb, results)
+    sheet_banh(wb, results)
     sheet_nuoc(wb, results)
     sheet_params(wb)
     sheet_du_lieu_tho(wb, df, pivot, results, load_kv_map(ROOT), rev_override=rev_override)
