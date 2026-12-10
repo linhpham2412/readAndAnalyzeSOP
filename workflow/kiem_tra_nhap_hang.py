@@ -242,35 +242,52 @@ def _norm_group_id(val):
 
 
 def load_ds_nhuong_quyen(root_dir=ROOT):
-    """Đọc danh mục NQ (Quản lý, Mã NQ, Tên NQ, Còn hoạt động, Gom nhóm) từ sheet 'Ds_nhuong_quyen' của templates/BC_TONG_base.xlsx."""
+    """Đọc danh mục NQ (Quản lý, Mã NQ, Tên NQ, Khu vực, Còn hoạt động, Gom nhóm) từ sheet 'Ds_nhuong_quyen' của templates/BC_TONG_base.xlsx."""
     ds_map = OrderedDict()
     tpl_path = os.path.join(root_dir, "templates", "BC_TONG_base.xlsx")
     if not os.path.isfile(tpl_path):
         return ds_map
     wb = openpyxl.load_workbook(tpl_path, read_only=True, data_only=True)
-    if "Ds_nhuong_quyen" in wb.sheetnames:
-        ws = wb["Ds_nhuong_quyen"]
-        gn_col = 5
-        for c in range(1, (ws.max_column or 5) + 1):
+    ds_name = next((s for s in wb.sheetnames if s.lower() == "ds_nhuong_quyen"), None)
+    if ds_name:
+        ws = wb[ds_name]
+        kv_col = None
+        act_col = None
+        gn_col = None
+        for c in range(1, (ws.max_column or 6) + 1):
             h = ws.cell(1, c).value
-            if isinstance(h, str) and "gom" in h.lower():
+            if not isinstance(h, str):
+                continue
+            hl = h.strip().lower()
+            if "khu vực" in hl and kv_col is None:
+                kv_col = c
+            elif "hoạt động" in hl and act_col is None:
+                act_col = c
+            elif "gom" in hl and gn_col is None:
                 gn_col = c
-                break
-        max_c = max(5, gn_col)
+        if act_col is None:
+            act_col = 5 if kv_col == 4 else 4
+        if gn_col is None:
+            gn_col = 6 if kv_col == 4 else 5
+        max_c = max(5, kv_col or 0, act_col, gn_col)
         for row in ws.iter_rows(min_row=2, max_col=max_c, values_only=True):
             vals = list(row) + [None] * max_c
-            ql, ma, ten, act_raw = vals[0], vals[1], vals[2], vals[3]
+            ql, ma, ten = vals[0], vals[1], vals[2]
+            kv_raw = vals[kv_col - 1] if kv_col else None
+            act_raw = vals[act_col - 1]
             gn_raw = vals[gn_col - 1]
             ma_key = _norm_code(ma)
             if not ma_key:
                 continue
             ql_str = str(ql).strip() if ql is not None else ""
             ten_str = str(ten).strip() if ten is not None else ""
+            kv_str = str(kv_raw).strip() if kv_raw is not None and str(kv_raw).strip() else ""
             act_val = _parse_bool_active(act_raw)
             ds_map[ma_key] = {
                 "ql": ql_str or NGOAI_DM,
                 "ma": ma_key,
                 "ten": ten_str,
+                "kv": kv_str,
                 "active": bool(act_val) if act_val is not None else False,
                 "group": _norm_group_id(gn_raw),
             }
@@ -436,18 +453,21 @@ def build_findings(res):
 
 def run_check(pivot, master):
     results = OrderedDict()
+    kv_map = load_kv_map(ROOT)
     for ma, info in master.items():
         if isinstance(info, dict):
             ql = info.get("ql", "")
             ten = info.get("ten", "")
+            kv = info.get("kv", "") or kv_map.get(_norm_code(ma), "Khác")
             active = info.get("active", True)
             group = info.get("group", "")
         else:
             ql, ten = info
+            kv = kv_map.get(_norm_code(ma), "Khác")
             active, group = True, ""
         row = pivot.get(ma, {})
         res = compute_nq(row)
-        res["ql"], res["ten"], res["co_don"] = ql, ten, bool(row)
+        res["ql"], res["ten"], res["kv"], res["co_don"] = ql, ten, kv, bool(row)
         res["active"], res["group"] = active, group
         res["findings"] = build_findings(res) if row else []
         total_banh = sum(res["banh"].values())
@@ -521,14 +541,14 @@ def sheet_summary(wb, results, title_info):
     ws["A2"] = (f"Tổng {len(results)} NQ  |  Đủ hàng: {n_ok}  |  Thiếu hàng: {n_th}  |  "
                 f"Không có đơn / không nhập bánh: {n_other}")
     ws["A3"] = "% = thực nhập*100/định mức SOP - 100 (âm = thiếu, dương = dư). Ngưỡng cảnh báo xem sheet 'Tham số'."
-    hdr = ["STT", "Quản lý", "Mã NQ", "Nhượng quyền", "Hoạt động?", "Gom nhóm", "Tình trạng",
+    hdr = ["STT", "Quản lý", "Mã NQ", "Nhượng quyền", "Khu vực / Tỉnh", "Hoạt động?", "Gom nhóm", "Tình trạng",
            "Số mục thiếu", "Nội dung cảnh báo", "Hamburger", "Hotdog", "Pita", "Sandwich", "Tổng ly SOP"]
-    _header(ws, 5, hdr, [5, 10, 9, 46, 15, 10, 20, 9, 80, 11, 9, 9, 10, 11])
+    _header(ws, 5, hdr, [5, 10, 9, 46, 16, 15, 10, 20, 9, 80, 11, 9, 9, 10, 11])
     order = {"THIẾU HÀNG": 0, "KHÔNG CÓ ĐƠN NHẬP": 1, "KHÔNG NHẬP BÁNH": 2, "ĐỦ HÀNG": 3}
     rows = sorted(results.items(), key=lambda kv: (order[kv[1]["status"]], -len(kv[1]["findings"]), kv[0]))
     for i, (ma, r) in enumerate(rows, 1):
         act_str = "Đang hoạt động" if r.get("active", True) else "Ngưng / Off"
-        vals = [i, r["ql"], ma, r["ten"], act_str, r.get("group") or "", r["status"],
+        vals = [i, r["ql"], ma, r["ten"], r.get("kv", "Khác"), act_str, r.get("group") or "", r["status"],
                 len(r["findings"]), findings_bullets(r),
                 round(r["banh"]["hamburger"]), round(r["banh"]["hotdog"]), round(r["banh"]["pita"]),
                 round(r["banh"]["sandwich"]), round(r["nuoc"]["ly_sop"])]
@@ -536,11 +556,11 @@ def sheet_summary(wb, results, title_info):
             c = ws.cell(5 + i, j, v)
             c.border = BORDER
             c.alignment = Alignment(wrap_text=True, vertical="top")
-            if j >= 10:
+            if j >= 11:
                 c.number_format = "#,##0"
         ws.row_dimensions[5 + i].height = max(15, 15 * len(r["findings"]))
-        ws.cell(5 + i, 7).fill = STATUS_FILL[r["status"]]
-    ws.freeze_panes = "E6"
+        ws.cell(5 + i, 8).fill = STATUS_FILL[r["status"]]
+    ws.freeze_panes = "F6"
     ws.auto_filter.ref = f"A5:{get_column_letter(len(hdr))}{5 + len(rows)}"
 
 
@@ -548,16 +568,16 @@ def sheet_matrix(wb, results):
     ws = wb.create_sheet("Ma trận %")
     ws["A1"] = "% nhập so với SOP bánh/nước (âm = thiếu, dương = dư). Ô đỏ = vượt ngưỡng cảnh báo."
     ws["A1"].font = Font(bold=True)
-    hdr = ["Quản lý", "Mã NQ", "Nhượng quyền"] + [n for _, _, n, _, _ in BANH_ITEMS] + \
+    hdr = ["Quản lý", "Mã NQ", "Nhượng quyền", "Khu vực / Tỉnh"] + [n for _, _, n, _, _ in BANH_ITEMS] + \
           ["Sữa bột (kg)", "Trà đen %", "Đường (kg)", "Cacao (kg)", "Pepsi (chai)", "Ly NVL quy đổi vs SOP %"]
-    _header(ws, 3, hdr, [10, 9, 44] + [13] * (len(hdr) - 3))
+    _header(ws, 3, hdr, [10, 9, 44, 16] + [13] * (len(hdr) - 4))
     ths = [t for *_, t in BANH_ITEMS]
     for i, (ma, r) in enumerate(results.items()):
         row = 4 + i
-        ws.cell(row, 1, r["ql"]); ws.cell(row, 2, ma); ws.cell(row, 3, r["ten"])
+        ws.cell(row, 1, r["ql"]); ws.cell(row, 2, ma); ws.cell(row, 3, r["ten"]); ws.cell(row, 4, r.get("kv", "Khác"))
         for j, (k, *_x) in enumerate(BANH_ITEMS):
             p = r["pct"][k]
-            c = ws.cell(row, 4 + j)
+            c = ws.cell(row, 5 + j)
             if p is None or not r["co_don"]:
                 c.value = None
             else:
@@ -566,7 +586,7 @@ def sheet_matrix(wb, results):
                 if p < ths[j]:
                     c.fill, c.font = RED, REDFONT
         n = r["nuoc"]
-        base = 4 + len(BANH_ITEMS)
+        base = 5 + len(BANH_ITEMS)
         vals = [n["sua"], n["pct_tra"] if n["sua"] > 0 else None, n["duong"], n["cacao"], n["pepsi"], n["pct_ly"]]
         for j, v in enumerate(vals):
             c = ws.cell(row, base + j, None if v is None or not r["co_don"] else round(v))
@@ -584,7 +604,7 @@ def sheet_matrix(wb, results):
                     bad = True
             if bad:
                 c.fill, c.font = RED, REDFONT
-    ws.freeze_panes = "D4"
+    ws.freeze_panes = "E4"
 
 
 def detail_rows(ma, r):
@@ -599,7 +619,7 @@ def detail_rows(ma, r):
             st = "THIẾU"
         else:
             st = "Đủ"
-        rows.append([r["ql"], ma, r["ten"], g, name, unit, round(r["act"][k]), round(r["sop"][k]),
+        rows.append([r["ql"], ma, r["ten"], r.get("kv", "Khác"), g, name, unit, round(r["act"][k]), round(r["sop"][k]),
                      None if p is None else round(p), th, st])
     n = r["nuoc"]
     def add(name, unit, a, s, p, th, flag_zero=False):
@@ -609,7 +629,7 @@ def detail_rows(ma, r):
             st = "THIẾU"
         else:
             st = "Đủ"
-        rows.append([r["ql"], ma, r["ten"], "Nước", name, unit, round(a), None if s is None else round(s),
+        rows.append([r["ql"], ma, r["ten"], r.get("kv", "Khác"), "Nước", name, unit, round(a), None if s is None else round(s),
                      None if p is None else round(p), th, st])
     add("Sữa bột", "kg", n["sua"], None, None, 0, True)
     add("Trà đen (so với lượng sữa bột)", "kg", n["tra"], n["tra_sop"], n["pct_tra"] if n["sua"] > 0 else None, -20)
@@ -621,12 +641,12 @@ def detail_rows(ma, r):
     return rows
 
 
-DETAIL_HDR = ["Quản lý", "Mã NQ", "Nhượng quyền", "Nhóm", "Nguyên liệu", "ĐVT so sánh", "Thực nhập (quy đổi)",
+DETAIL_HDR = ["Quản lý", "Mã NQ", "Nhượng quyền", "Khu vực / Tỉnh", "Nhóm", "Nguyên liệu", "ĐVT so sánh", "Thực nhập (quy đổi)",
               "Định mức SOP", "% chênh", "Ngưỡng cảnh báo %", "Kết quả"]
 
 
 def _write_detail(ws, start_row, rows):
-    _header(ws, start_row, DETAIL_HDR, [10, 9, 44, 8, 44, 11, 14, 13, 10, 12, 28])
+    _header(ws, start_row, DETAIL_HDR, [10, 9, 44, 16, 8, 44, 11, 14, 13, 10, 12, 28])
     for i, rw in enumerate(rows):
         for j, v in enumerate(rw, 1):
             c = ws.cell(start_row + 1 + i, j, v)
@@ -654,10 +674,10 @@ def sheet_detail(wb, results):
 
 def sheet_nuoc(wb, results):
     ws = wb.create_sheet("SOP nước")
-    hdr = ["Quản lý", "Mã NQ", "Nhượng quyền", "Ly theo SOP (từ bánh)", "Ly Trà sữa (từ sữa bột)", "Ly Cacao",
+    hdr = ["Quản lý", "Mã NQ", "Nhượng quyền", "Khu vực / Tỉnh", "Ly theo SOP (từ bánh)", "Ly Trà sữa (từ sữa bột)", "Ly Cacao",
            "Ly Pepsi", "Ly Hồng trà chanh", "Tổng ly từ NVL", "% chênh so SOP", "Sữa bột (kg)", "Trà đen (kg)",
            "Trà đen theo SOP (kg)", "Đường (kg)", "Đường theo SOP (kg)", "Kết quả"]
-    _header(ws, 1, hdr, [10, 9, 44] + [13] * 12 + [16])
+    _header(ws, 1, hdr, [10, 9, 44, 16] + [13] * 12 + [16])
     i = 0
     for ma, r in results.items():
         if not r["co_don"]:
@@ -665,17 +685,17 @@ def sheet_nuoc(wb, results):
         n = r["nuoc"]
         lv = n["ly_nvl"]
         ok = n["pct_ly"] is None or n["pct_ly"] >= TH_NUOC_LY
-        vals = [r["ql"], ma, r["ten"], round(n["ly_sop"]), round(lv["Trà sữa"]), round(lv["Cacao"]), round(lv["Pepsi"]),
+        vals = [r["ql"], ma, r["ten"], r.get("kv", "Khác"), round(n["ly_sop"]), round(lv["Trà sữa"]), round(lv["Cacao"]), round(lv["Pepsi"]),
                 round(lv["Hồng trà chanh"]), round(n["ly_nvl_tong"]),
                 None if n["pct_ly"] is None else round(n["pct_ly"]),
                 round(n["sua"]), round(n["tra"]), round(n["tra_sop"]), round(n["duong"]), round(n["duong_sop"]),
                 "Đủ" if ok else "THIẾU"]
         for j, v in enumerate(vals, 1):
             ws.cell(2 + i, j, v).border = BORDER
-        ws.cell(2 + i, 16).fill = GREEN if ok else RED
+        ws.cell(2 + i, 17).fill = GREEN if ok else RED
         i += 1
-    ws.freeze_panes = "D2"
-    ws.auto_filter.ref = f"A1:P{1 + i}"
+    ws.freeze_panes = "E2"
+    ws.auto_filter.ref = f"A1:Q{1 + i}"
 
 
 def _text(ws, row, col, v):
@@ -738,8 +758,9 @@ def load_kv_map(root_dir=ROOT):
     if os.path.isfile(tpl_path):
         try:
             wb = openpyxl.load_workbook(tpl_path, read_only=True, data_only=True)
-            if "Ds_nhuong_quyen" in wb.sheetnames:
-                ws = wb["Ds_nhuong_quyen"]
+            ds_name = next((s for s in wb.sheetnames if s.lower() == "ds_nhuong_quyen"), None)
+            if ds_name:
+                ws = wb[ds_name]
                 kv_col = None
                 for c in range(1, ws.max_column + 1):
                     h = ws.cell(1, c).value

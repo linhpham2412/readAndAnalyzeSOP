@@ -1242,21 +1242,37 @@ def load_base_workbook_state(base_path: str, year: int, month: int, weekly_info:
     stores: "OrderedDict[str, dict]" = OrderedDict()
     tpl_path = DEFAULT_TEMPLATE if os.path.exists(DEFAULT_TEMPLATE) else base_path
     wb_tpl = openpyxl.load_workbook(tpl_path, read_only=True, data_only=True)
-    tpl_ds_name = "Ds_nhuong_quyen" if "Ds_nhuong_quyen" in wb_tpl.sheetnames else ("DSNQ" if "DSNQ" in wb_tpl.sheetnames else None)
+    tpl_ds_name = next((s for s in wb_tpl.sheetnames if s.lower() in ("ds_nhuong_quyen", "dsnq")), None)
     if tpl_ds_name:
         ws_tpl = wb_tpl[tpl_ds_name]
         tpl_gn_col = _find_gom_nhom_col(ws_tpl)
+        tpl_kv_col = None
+        tpl_act_col = None
+        for c in range(1, ws_tpl.max_column + 1):
+            h = ws_tpl.cell(1, c).value
+            if h is None:
+                continue
+            h_norm = strip_accents(str(h).strip()).lower()
+            if "khu vuc" in h_norm and tpl_kv_col is None:
+                tpl_kv_col = c
+            elif "hoat dong" in h_norm and tpl_act_col is None:
+                tpl_act_col = c
+        if tpl_act_col is None:
+            tpl_act_col = 5 if tpl_kv_col == 4 else 4
+
         for r in range(2, ws_tpl.max_row + 1):
             ql_raw = ws_tpl.cell(r, 1).value
             ma_raw = ws_tpl.cell(r, 2).value
             ten_raw = ws_tpl.cell(r, 3).value
-            act_raw = ws_tpl.cell(r, 4).value
+            kv_raw = ws_tpl.cell(r, tpl_kv_col).value if tpl_kv_col else None
+            act_raw = ws_tpl.cell(r, tpl_act_col).value if tpl_act_col else None
             gn_raw = ws_tpl.cell(r, tpl_gn_col).value if tpl_gn_col else None
             if not ma_raw:
                 continue
             ma = norm_code(ma_raw)
             ql = norm_supporter(ql_raw)
             ten = (str(ten_raw).strip() if ten_raw else "") or weekly_info["names"].get(ma, "") or legacy_names.get(ma, "")
+            kv_str = str(kv_raw).strip() if kv_raw is not None and str(kv_raw).strip() else ""
             act = _parse_bool_active(act_raw)
             if act is None:
                 has_curr = ma in weekly_info["pivot"]
@@ -1267,7 +1283,7 @@ def load_base_workbook_state(base_path: str, year: int, month: int, weekly_info:
                 "ma": ma,
                 "ten": ten,
                 "active": bool(act),
-                "kv": legacy_kv.get(ma, "Khác"),
+                "kv": kv_str or legacy_kv.get(ma, "Khác"),
                 "group": _norm_group_id(gn_raw),
                 "is_new": False,
             }
